@@ -3596,7 +3596,7 @@
         }
         html += `</div>`;
 
-        // Nearby nodes (privacy: a scan never reveals other meshes' ids).
+        // Nearby nodes on other meshes, which a scan finds by address only.
         html += `<div class="mesh-section"><h2>Nearby Drachometer nodes</h2>`;
         const nearby = (meshUI.scan && meshUI.scan.unmatched_nodes) || [];
         const ownMeshNodes = meshUI.scan
@@ -3610,14 +3610,14 @@
           s.enabled && ownMeshNodes
             ? `${ownMeshNodes} node(s) of your mesh were found on the local subnets. `
             : ""
-        }Mesh ids are never broadcast — ask a node's owner for their share string to join.</p>`;
+        }To join another mesh, ask the owner of one of its nodes for their share string.</p>`;
         if (meshUI.scanning) {
           html += `<p class="mesh-msg info">Scanning local subnets\u2026</p>`;
         } else if (nearby.length) {
           html += `<ul class="mesh-list">${nearby
             .map(
               (n) =>
-                `<li><span>${esc(n.advertise || "")}</span><span class="muted">mesh id not disclosed</span></li>`,
+                `<li><span>${esc(n.advertise || "")}</span><span class="muted">on another mesh</span></li>`,
             )
             .join("")}</ul>`;
         } else {

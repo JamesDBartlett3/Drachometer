@@ -11,14 +11,14 @@ every peer it knows (a heartbeat) and, once a peer has been unreachable for a
 few rounds, rescans the subnet it used to live on -- together these recover a
 peer whose address changed, whichever side can still reach the other.
 
-Scope is deliberately limited to LAN/VM networks. Most mesh endpoints require
-callers to present the mesh identifier (``<name>-<8 hex>``), which acts only
-as a lightweight shared-secret gate to prevent accidental or casual
-cross-mesh merges on a shared LAN (coworkers, roommates). Discovery keeps one
-anonymous, read-only probe that answers yes/no for a *presented* mesh id but
-never reveals which mesh a node belongs to, so a stranger scanning the LAN
-cannot harvest mesh ids. This is **not** robust authentication and there is
-still no TLS, so do not expose mesh ports to the public internet.
+Threat model: the LAN is assumed to be physically secure, with no untrusted
+endpoints allowed to connect to it. There is no authentication and no TLS, so
+never expose mesh ports to the internet or run a mesh on a shared network.
+
+The mesh identifier (``<name>-<8 hex>``) is for identification and routing, not
+security. Endpoints require it so that several meshes can run on one subnet
+without corrupting each other's databases. It is not a secret and is sent in
+plain text; do not add code that relies on it to keep anyone out.
 
 This file is both an importable library (the hook and the dashboard server import
 it) and a CLI for setup and maintenance::
@@ -940,6 +940,7 @@ def _make_mesh_handler(cfg: dict, registry: _PeerRegistry, app_version: str,
             return bool(presented_mesh_id) and presented_mesh_id == cfg.get("mesh_id")
 
         def _require_mesh_id(self, presented_mesh_id: str | None) -> bool:
+            # Keeps separate meshes apart; this is not access control.
             if self._mesh_authorized(presented_mesh_id):
                 return True
             self._send_json({"error": "mesh mismatch"}, status=403)
@@ -949,12 +950,9 @@ def _make_mesh_handler(cfg: dict, registry: _PeerRegistry, app_version: str,
             path, _, query = self.path.partition("?")
             params = dict(urllib.parse.parse_qsl(query, keep_blank_values=True))
             if path == "/mesh/discover":
-                # Anonymous discovery probe. Deliberately reveals nothing about
-                # which mesh this node belongs to: a caller who already knows
-                # the mesh id gets a yes/no match answer (enough for subnet
-                # rediscovery and for verifying a peer before joining), but a
-                # stranger scanning the LAN cannot harvest mesh ids -- and the
-                # mesh id is the only gate on every other endpoint.
+                # Discovery probe: answers whether this node belongs to the
+                # mesh id the caller presents, which is all that subnet
+                # rediscovery and verifying a peer before joining need.
                 presented = params.get("mesh_id")
                 self._send_json({
                     "ok": bool(cfg.get("enabled") and cfg.get("mesh_id") and cfg.get("node_id")),
@@ -1597,13 +1595,11 @@ def _hosts_for_subnets(subnets: list[str], cap: int = DISCOVERY_MAX_HOSTS) -> li
 def probe_discovery(host: str, port: int = DEFAULT_PORT,
                     timeout: float = DISCOVERY_TIMEOUT,
                     mesh_id: str | None = None) -> dict | None:
-    """Probe a host with the anonymous discovery endpoint.
+    """Probe a host with the discovery endpoint.
 
-    The response never contains a mesh id; when ``mesh_id`` is supplied it is
-    presented as a candidate and a positive ``mesh_id_match`` proves the host
-    belongs to that mesh (the caller already knows the id, so echoing it back
-    is harmless). Returns None for unreachable hosts or non-drachometer
-    services.
+    When ``mesh_id`` is supplied, ``mesh_id_match`` says whether the host
+    belongs to that mesh. Returns None for unreachable hosts or
+    non-drachometer services.
     """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
@@ -1692,10 +1688,9 @@ def discover_meshes(port: int = DEFAULT_PORT, timeout: float = DISCOVERY_TIMEOUT
     Nodes answering for the mesh this node currently belongs to are grouped
     under it (this is what lets a dark peer be rediscovered after its address
     changed). Every other reachable drachometer node is reported in
-    ``unmatched_nodes`` *without* a mesh id -- the discovery endpoint is
-    anonymous, so a scan can never harvest other meshes' identities. The result
-    is cached for the live-status endpoint so the header indicator can list
-    nearby nodes without re-scanning every poll.
+    ``unmatched_nodes`` by address only. The result is cached for the
+    live-status endpoint so the header indicator can list nearby nodes without
+    re-scanning every poll.
     """
     cfg = load_config() or {}
     current = cfg.get("mesh_id") if cfg.get("enabled") else None
@@ -2281,7 +2276,7 @@ def cmd_discover(args) -> int:
         for node in m["nodes"]:
             print(f"      {node['advertise']}")
     for node in result.get("unmatched_nodes", []):
-        print(f"  nearby drachometer node: {node['advertise']} (mesh id not disclosed)")
+        print(f"  nearby drachometer node: {node['advertise']} (on another mesh)")
     if not result["meshes"] and not result.get("unmatched_nodes"):
         print("No drachometer nodes found.")
     return 0
@@ -2310,7 +2305,7 @@ def run_self_test() -> dict:
     pull-based anti-entropy gossip the daemon runs, so the checks exercise
     the spec, not a mock of it:
 
-      1. discovery probes never reveal a mesh id; a presented id matches
+      1. discovery reports only whether a presented id matches, and it matches
          only for the right mesh
       2. the handshake proves node identity; every data endpoint rejects a
          wrong mesh id (403); announce registers the peer (heartbeat)

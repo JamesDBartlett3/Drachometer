@@ -336,12 +336,20 @@ Mesh is now set up **from the dashboard**, not during installation. Open the das
 ### Scope and safety
 
 - **LAN/VM networks only.** This is designed for a home/lab network or a set of VMs. It is **out of scope** for the public internet/WAN.
-- **Not a security boundary.** There is no authentication and no TLS. The mesh identifier exists to prevent _accidental_ cross-merges between unrelated meshes that happen to share a LAN (coworkers, roommates) — not to keep data private. **Do not expose the mesh port to the internet.** Restrict it with your firewall to the LAN/VM subnet.
+- **Trusted networks only.** See the threat model below.
+
+### Threat model
+
+**The mesh assumes the LAN it runs on is physically secure and that no untrusted device is allowed to connect to it.** Every device on the network is trusted. There is no authentication and no encryption, so anything that can reach the mesh port can read the replicated usage history (including working directories and tool inputs, such as the commands Claude ran) and add records to it.
+
+**The mesh ID is for identification and routing, not security.** It lets several meshes run on the same subnet without corrupting each other's databases. It is not a password: nodes send it in plain text when they scan and sync, and it is not meant to keep anyone out.
+
+Where that assumption does not hold, such as on public, guest, or shared Wi-Fi, turn the mesh off before connecting (**Leave** in the dashboard, or the `disable` command). Never expose the mesh port to the internet; restrict it to your LAN/VM subnet with your [firewall](#firewall).
 
 ### How it works
 
 - Every local write to `turns`/`tool_calls` also appends an immutable event to an append-only `oplog`, keyed by a **content hash** so applying the same event twice is a no-op.
-- Nodes gossip over plain HTTP using **pull-based anti-entropy**: a node compares per-origin event counts with each peer and fetches only the events it is missing. No broker and no third-party dependencies.
+- Nodes gossip over plain HTTP using **pull-based anti-entropy**: a node compares a fingerprint of the events it holds from each origin with its peers' and fetches only the events it is missing. No broker and no third-party dependencies.
 - Every gossip round, each node also re-announces itself to every peer it knows (a heartbeat) and, once a peer has been unreachable for a few rounds, rescans the subnet that peer used to be on. Together these recover a peer whose address changed (e.g. a VM's NAT subnet was regenerated) as long as at least one side can still reach the other.
 - Because each Claude Code session runs on a single machine, `session_id` partitions writes by node, so merging is a conflict-free **union**. The rare case of the same turn re-logged is resolved last-writer-wins by timestamp.
 
@@ -349,8 +357,8 @@ Mesh is now set up **from the dashboard**, not during installation. Open the das
 
 Open the dashboard, click the **hamburger menu (☰)** to the left of the logo (this opens the Settings modal), and switch to the **Mesh Network** tab — or just click the "peers connected" pill when you already belong to a mesh. The Mesh tab:
 
-- **Scans all local subnets on every enabled NIC** for other Drachometer nodes. Nodes running *your* mesh are matched by id; nodes on other (or no) meshes are listed by address only — **a scan never reveals another mesh's id**, since the id is the only gate on every mesh endpoint.
-- **Join an existing mesh:** paste the mesh share string (`<mesh-id> <lan-ip>:<port>`) into the "Join by mesh id" box — the id, the address, or both, in one paste. Ask the mesh owner for theirs; it's one click to copy on their side. This shared secret keeps unrelated meshes on the same LAN from accidentally merging.
+- **Scans all local subnets on every enabled NIC** for other Drachometer nodes. Nodes running *your* mesh are matched by id; nodes on other meshes are listed by address only.
+- **Join an existing mesh:** paste the mesh share string (`<mesh-id> <lan-ip>:<port>`) into the "Join by mesh id" box — the id, the address, or both, in one paste. Ask the mesh owner for theirs; it's one click to copy on their side. The id keeps separate meshes on the same LAN from merging; it is [not a secret](#threat-model).
 - **Create a new mesh:** give it a name and a new mesh id like `home-a1b2c3d4` is generated.
 - **Listen interface:** choose which NIC/subnet accepts mesh connections (all interfaces, loopback only, or a detected address); applying a change restarts the listener and updates the advertised address to match.
 - **Leave:** stop replicating. History is preserved and your node identity is kept for re-joining later.
@@ -403,7 +411,7 @@ python "$HOME/.claude/hooks/drachometer/drachometer_mesh.py" self-test --json # 
 
 The simulation is fully self-contained and headless: both simulated nodes run the real mesh HTTP handler on ephemeral loopback ports with throwaway databases in a temp directory and a throwaway mesh id. Your real database, mesh configuration, and mesh log are never read or written, so it is safe to run whether mesh is enabled, disabled, or unconfigured. It runs in well under a second and checks, among other things:
 
-- anonymous discovery never reveals a mesh id, and a presented id matches only for the right mesh;
+- discovery reports whether a presented mesh id matches, and matches only for the right mesh;
 - the handshake proves node identity, and every data endpoint rejects a wrong mesh id (403);
 - initial sync converges both nodes' oplogs in both directions, and replicated turns project faithfully;
 - new records emitted mid-test propagate, with tool calls linked to their turns;

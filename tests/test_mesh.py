@@ -1127,8 +1127,8 @@ class TestSubnetDiscovery(MeshTestBase):
         self.assertFalse(anonymous["mesh_id_match"])
         self.assertNotIn("mesh_id", anonymous)
 
-        # Anonymous discovery proves "a drachometer node lives here" but must
-        # never disclose which mesh it belongs to.
+        # Without a mesh id to compare, discovery only reports that a
+        # drachometer node lives here.
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/mesh/discover", timeout=0.5) as resp:
             discovered = json.loads(resp.read().decode("utf-8"))
         self.assertTrue(discovered["ok"])
@@ -1170,7 +1170,7 @@ class TestSubnetDiscovery(MeshTestBase):
 
     def test_discover_scans_report_other_nodes_without_mesh_ids(self):
         # Nodes from a different mesh show up as reachable drachometer nodes
-        # but their mesh identity is never disclosed to a scanning stranger.
+        # and are listed by address only.
         db_a = self.tmp / "a.db"
         seed_db(db_a, "nodeA", ["a1"])
         port, listen_socket = self._reserve_port()
