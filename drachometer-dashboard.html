@@ -669,8 +669,28 @@
       .mesh-outcome.fail {
         color: var(--red);
       }
+      .mesh-outcome.warn {
+        color: var(--yellow, #facc15);
+      }
       .mesh-peers {
         color: var(--text);
+      }
+      .version-banner {
+        border-color: rgba(250, 204, 21, 0.5);
+        background: rgba(250, 204, 21, 0.12);
+        color: var(--text);
+      }
+      .machine-picker {
+        display: none;
+        max-width: 220px;
+      }
+      .machine-picker.visible {
+        display: block;
+      }
+      .table-note {
+        color: var(--muted);
+        font-size: 12px;
+        margin: 10px 0 0;
       }
 
       /* Mesh configuration modal */
@@ -902,6 +922,7 @@
         <span class="mesh-outcome" id="mesh-outcome"></span>
         <span class="mesh-peers" id="mesh-peers">0 peers connected</span>
       </button>
+      <select id="machine-picker" class="mesh-select machine-picker" aria-label="Machine" title="Whose usage to show"></select>
       <div class="date-slicer" id="date-slicer">
         <button class="readme-btn" id="readme-btn">README</button>
         <button class="active" data-range="all">All</button>
@@ -921,6 +942,7 @@
       <span id="header-meta" class="meta"></span>
     </header>
     <div id="update-banner" class="update-banner"></div>
+    <div id="version-banner" class="update-banner version-banner" role="alert"></div>
 
     <div class="modal-overlay" id="readme-modal">
       <div class="modal">
@@ -1195,10 +1217,137 @@
       }
 
       function turnsWhere() {
-        return "WHERE 1=1" + getDateClause("recorded_at");
+        return "WHERE 1=1" + getDateClause("recorded_at") + getMachineClause();
       }
-      function toolsWhere() {
-        return "WHERE 1=1" + getDateClause("tc.recorded_at");
+
+      // --- Machines ---
+      let selectedMachine = localStorage.getItem("ctud_machine") || "all"; // "all", "local" or an id
+      let machines = []; // [{ id, name, isLocal }], this machine first
+
+      function getMachineClause() {
+        const chosen = machines.find((m) =>
+          selectedMachine === "local" ? m.isLocal : m.id === selectedMachine,
+        );
+        if (!chosen || machines.length < 2) return "";
+        return ` AND machine_id = '${chosen.id.replace(/'/g, "''")}'`;
+      }
+
+      function machineName(id) {
+        const m = machines.find((m) => m.id === id);
+        return m ? m.name : "";
+      }
+
+      const showsSeveralMachines = () => machines.length > 1 && !getMachineClause();
+
+      function machineList(rows, localId) {
+        const names = rows.map((r) => r.name || `machine ${r.machine_id.slice(0, 8)}`);
+        return rows
+          .map((r, i) => ({
+            id: r.machine_id,
+            name:
+              names.filter((n) => n === names[i]).length > 1
+                ? `${names[i]} (${r.machine_id.slice(0, 8)})`
+                : names[i],
+            isLocal: r.machine_id === localId,
+          }))
+          .sort((a, b) => b.isLocal - a.isLocal || a.name.localeCompare(b.name));
+      }
+
+      function renderMachinePicker() {
+        const [local] = query("SELECT value FROM mesh_meta WHERE key = 'local_machine_id'");
+        machines = machineList(
+          query(`SELECT ids.machine_id, m.name FROM (
+                   SELECT machine_id FROM usage
+                   UNION SELECT value FROM mesh_meta WHERE key = 'local_machine_id'
+                 ) ids LEFT JOIN machines m ON m.machine_id = ids.machine_id
+                 WHERE ids.machine_id IS NOT NULL`),
+          local && local.value,
+        );
+        const picker = document.getElementById("machine-picker");
+        picker.classList.toggle("visible", machines.length > 1);
+        const html =
+          '<option value="all">All machines</option>' +
+          machines
+            .map((m) =>
+              m.isLocal
+                ? `<option value="local">This machine (${esc(m.name)})</option>`
+                : `<option value="${esc(m.id)}">${esc(m.name)}</option>`,
+            )
+            .join("");
+        // Rebuilding the options closes the list if the user has it open.
+        if (picker.dataset.html !== html) {
+          picker.innerHTML = html;
+          picker.dataset.html = html;
+        }
+        picker.value = getMachineClause() ? selectedMachine : "all";
+      }
+
+      // --- Usage: turns where this database has them, hourly totals elsewhere ---
+      // Retention deletes turns but keeps each machine's hourly totals. An hour
+      // is read from the totals only when they cover more turns than the rows
+      // still here, so nothing is ever counted twice.
+      const USAGE_SQL = `
+    DROP TABLE IF EXISTS temp.usage;
+    DROP TABLE IF EXISTS temp.purged_hours;
+    CREATE TEMP TABLE purged_hours (
+      machine_id TEXT, hour TEXT, PRIMARY KEY (machine_id, hour)
+    ) WITHOUT ROWID;
+    INSERT INTO purged_hours
+      SELECT h.machine_id, h.hour FROM usage_hourly h
+      GROUP BY h.machine_id, h.hour
+      HAVING SUM(h.turns) > (
+        SELECT COUNT(*) FROM turns t
+        WHERE t.machine_id = h.machine_id
+          AND t.recorded_at >= h.hour || ':' AND t.recorded_at < h.hour || ';');
+    CREATE TEMP TABLE usage AS
+      SELECT t.recorded_at, t.machine_id, t.session_id, 1 AS turns,
+             t.session_start AS session_starts,
+             t.input_tokens, t.output_tokens, t.cache_read_tokens, t.cache_creation_tokens,
+             t.cwd, t.git_branch, COALESCE(m.model_key, t.model) AS model,
+             t.tool_counts, 0 AS is_total
+      FROM turns t LEFT JOIN models m ON m.id = t.model_id
+      WHERE NOT EXISTS (
+        SELECT 1 FROM purged_hours p
+        WHERE p.machine_id = t.machine_id AND p.hour = substr(t.recorded_at, 1, 13))
+      UNION ALL
+      SELECT h.hour || ':00:00+00:00', h.machine_id, NULL, h.turns, h.session_starts,
+             h.input_tokens, h.output_tokens, h.cache_read_tokens, h.cache_creation_tokens,
+             NULLIF(h.cwd, ''), NULLIF(h.git_branch, ''), NULLIF(h.model_key, ''),
+             h.tool_counts, 1
+      FROM usage_hourly h
+      JOIN purged_hours p ON p.machine_id = h.machine_id AND p.hour = h.hour
+      WHERE h.turns > 0;`;
+
+      // Every freshly loaded database goes through this before the first query.
+      function prepareDb() {
+        ensureDbSchema();
+        DB.run(USAGE_SQL);
+        renderMachinePicker();
+      }
+
+      function toolCountsOf(row) {
+        try {
+          return Object.entries(JSON.parse(row.tool_counts || "{}"));
+        } catch {
+          return [];
+        }
+      }
+
+      // Calls per tool, plus the tokens of the turns that used it. An hourly
+      // total cannot say which of its turns used a tool, so those add calls only.
+      function computeToolRows(rows) {
+        const byTool = new Map();
+        rows.forEach((r) => {
+          toolCountsOf(r).forEach(([name, n]) => {
+            if (!byTool.has(name))
+              byTool.set(name, { tool_name: name, n: 0, partial: false, ...blankAgg() });
+            const tool = byTool.get(name);
+            tool.n += n;
+            if (r.is_total) tool.partial = true;
+            else addTurn(tool, r);
+          });
+        });
+        return [...byTool.values()].sort((a, b) => b.n - a.n).slice(0, 15);
       }
 
       function query(sql) {
@@ -1244,6 +1393,42 @@
               SELECT m.id FROM models m WHERE m.model_key = turns.model
             )
             WHERE model_id IS NULL AND model IS NOT NULL AND TRIM(model) <> ''`);
+        }
+        // Files from releases up to 0.0.5 know nothing about machines or totals.
+        DB.run(`CREATE TABLE IF NOT EXISTS mesh_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS machines (
+            machine_id TEXT PRIMARY KEY, name TEXT NOT NULL, updated_at TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS usage_hourly (
+            machine_id TEXT, hour TEXT, model_key TEXT, cwd TEXT, git_branch TEXT,
+            turns INTEGER, session_starts INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+            cache_read_tokens INTEGER, cache_creation_tokens INTEGER, tool_counts TEXT, rev INTEGER);`);
+        if (!columnExists("turns", "machine_id"))
+          DB.run("ALTER TABLE turns ADD COLUMN machine_id TEXT");
+        DB.run(`UPDATE turns SET machine_id = COALESCE(
+            (SELECT value FROM mesh_meta WHERE key = 'local_machine_id'), 'this database')
+          WHERE machine_id IS NULL`);
+        if (!columnExists("turns", "session_start"))
+          DB.run("ALTER TABLE turns ADD COLUMN session_start INTEGER");
+        DB.run(`UPDATE turns SET session_start = NOT EXISTS (
+            SELECT 1 FROM turns e WHERE e.session_id = turns.session_id
+            AND (e.recorded_at, e.id) < (turns.recorded_at, turns.id))
+          WHERE session_start IS NULL`);
+        if (!columnExists("turns", "tool_counts")) {
+          DB.run("ALTER TABLE turns ADD COLUMN tool_counts TEXT");
+          const counts = {};
+          // A call belongs to the first turn recorded at or after it; the
+          // turn_pk stored by those releases often names the turn before.
+          query(`SELECT turn_pk, tool_name, COUNT(*) AS n FROM (
+                   SELECT tool_name, (SELECT t.id FROM turns t
+                     WHERE t.session_id = tc.session_id AND t.recorded_at >= tc.recorded_at
+                     ORDER BY t.recorded_at, t.id LIMIT 1) AS turn_pk
+                   FROM tool_calls tc WHERE tool_name IS NOT NULL)
+                 WHERE turn_pk IS NOT NULL GROUP BY 1, 2`).forEach(
+            (r) => ((counts[r.turn_pk] ||= {})[r.tool_name] = r.n),
+          );
+          Object.entries(counts).forEach(([id, c]) =>
+            DB.run("UPDATE turns SET tool_counts = ? WHERE id = ?", [JSON.stringify(c), id]),
+          );
         }
       }
 
@@ -1309,6 +1494,14 @@
       let lastSessionData = [],
         lastTurnData = [],
         lastAllTurns = [];
+
+      // Shown under the tables that list individual turns.
+      function purgedNote() {
+        const n = lastAllTurns.reduce((sum, r) => sum + (r.is_total ? r.turns : 0), 0);
+        return n
+          ? `<p class="table-note">${n.toLocaleString()} turn${n === 1 ? "" : "s"} in this range ${n === 1 ? "is" : "are"} past the retention window on this machine: included in every total, but not listed here.</p>`
+          : "";
+      }
 
       // --- Table tabs (Repositories / Folders / Sessions / Recent Turns) ---
       let activeTableTab = "repos";
@@ -1438,7 +1631,7 @@
       }
 
       function addTurn(agg, r) {
-        agg.turns += 1;
+        agg.turns += r.turns ?? 1; // an hourly total stands for several
         agg.input_tokens += r.input_tokens || 0;
         agg.output_tokens += r.output_tokens || 0;
         agg.cache_read_tokens += r.cache_read_tokens || 0;
@@ -1652,6 +1845,7 @@
           .map(
             (s) => `<tr>
       <td class="mono">${esc(s.session_id.slice(0, 12))}...</td>
+      ${showsSeveralMachines() ? `<td>${esc(s.machine)}</td>` : ""}
       <td class="mono">${esc(shortModel(s.model))}</td>
       <td class="mono" title="${esc(s.cwd)}">${shortPath(s.cwd)}</td>
       <td class="mono">${esc(s.git_branch)}</td>
@@ -1668,12 +1862,13 @@
         tableContainer().innerHTML = `<table>
     ${tableHeaderRow(cols, sortState.sessions)}
     ${rows}
-  </table>`;
+  </table>${purgedNote()}`;
       }
 
       function sessionColumns() {
         return [
           { key: "session_id", label: "Session", cls: "" },
+          ...(showsSeveralMachines() ? [{ key: "machine", label: "Machine", cls: "" }] : []),
           { key: "model", label: "Model", cls: "" },
           { key: "cwd", label: "Directory", cls: "" },
           { key: "git_branch", label: "Branch", cls: "" },
@@ -1694,6 +1889,7 @@
           .map(
             (t) => `<tr>
       <td class="mono">${localDateTime(t.recorded_at)}</td>
+      ${showsSeveralMachines() ? `<td>${esc(t.machine)}</td>` : ""}
       <td class="mono">${esc(shortModel(t.model))}</td>
       <td class="mono" title="${esc(t.cwd)}">${shortPath(t.cwd)}</td>
       <td class="mono">${esc(t.git_branch)}</td>
@@ -1710,12 +1906,13 @@
         tableContainer().innerHTML = `<table>
     ${tableHeaderRow(cols, sortState.turns)}
     ${rows}
-  </table>`;
+  </table>${purgedNote()}`;
       }
 
       function turnsColumns() {
         return [
           { key: "recorded_at", label: "Time", cls: "" },
+          ...(showsSeveralMachines() ? [{ key: "machine", label: "Machine", cls: "" }] : []),
           { key: "model", label: "Model", cls: "" },
           { key: "cwd", label: "Directory", cls: "" },
           { key: "git_branch", label: "Branch", cls: "" },
@@ -1924,26 +2121,27 @@
 
         const totals =
           query(`
-    SELECT COUNT(*) as turns,
-           COUNT(DISTINCT session_id) as sessions,
+    SELECT COALESCE(SUM(turns), 0) as turns,
+           -- Totals only know how many sessions began in their hour.
+           CASE WHEN MAX(is_total) THEN SUM(session_starts)
+                ELSE COUNT(DISTINCT session_id) END as sessions,
            SUM(input_tokens) as input_tokens,
            SUM(output_tokens) as output_tokens,
            SUM(cache_read_tokens) as cache_read_tokens,
            SUM(cache_creation_tokens) as cache_creation_tokens
-    FROM turns ${tw}`)[0] || {};
+    FROM usage ${tw}`)[0] || {};
 
-        // Per-row cost using each row's own model. Summed per session here so the
-        // Sessions table prices each turn at its own model (a session that mixed
-        // Opus and Sonnet is costed correctly, not at one model's rate for all tokens).
+        // Per-row cost using each row's own model.
         const allTurns = query(`
-    SELECT t.session_id, t.input_tokens, t.output_tokens, t.cache_read_tokens,
-           t.cache_creation_tokens, t.cwd, t.git_branch,
-           COALESCE(m.model_key, t.model) as model,
+    SELECT t.recorded_at, t.turns, t.is_total, t.tool_counts,
+           t.input_tokens, t.output_tokens, t.cache_read_tokens,
+           t.cache_creation_tokens, t.cwd, t.git_branch, t.model,
            m.input_price_per_mtok, m.output_price_per_mtok,
            m.cache_read_price_per_mtok, m.cache_creation_price_per_mtok
-    FROM turns t
-    LEFT JOIN models m ON m.id = t.model_id
-    ${twt}`);
+    FROM usage t
+    LEFT JOIN models m ON m.model_key = t.model
+    ${twt} ORDER BY t.recorded_at`);
+        lastAllTurns = allTurns;
         const totalCost = allTurns.reduce((sum, r) => sum + costOf(r), 0);
 
         // Repo grouping needs every cwd in the DB (not just the date filter)
@@ -1952,7 +2150,7 @@
         // answers for any newly-seen cwd.
         allCwdSet = new Set(
           query(
-            `SELECT DISTINCT cwd FROM turns WHERE cwd IS NOT NULL AND cwd <> ''`,
+            `SELECT DISTINCT cwd FROM usage WHERE cwd IS NOT NULL AND cwd <> ''`,
           )
             .map((r) => normPath(r.cwd))
             .filter(Boolean),
@@ -1961,8 +2159,17 @@
           if (changed && activeTableTab === "repos") renderRepoTable();
         });
 
+        // Sessions are listed from the turns themselves, each priced at its own
+        // model (a session can mix Opus and Sonnet).
         const costBySession = {};
-        allTurns.forEach((r) => {
+        query(`
+    SELECT t.session_id, t.input_tokens, t.output_tokens, t.cache_read_tokens,
+           t.cache_creation_tokens, COALESCE(m.model_key, t.model) as model,
+           m.input_price_per_mtok, m.output_price_per_mtok,
+           m.cache_read_price_per_mtok, m.cache_creation_price_per_mtok
+    FROM turns t
+    LEFT JOIN models m ON m.id = t.model_id
+    ${twt}`).forEach((r) => {
           costBySession[r.session_id] =
             (costBySession[r.session_id] || 0) + costOf(r);
         });
@@ -1975,9 +2182,7 @@
         const cacheHitPct =
           totalInput > 0 ? (cacheReadTokens / totalInput) * 100 : 0;
 
-        const allLocalDates = query(`SELECT recorded_at FROM turns ${tw}`).map(
-          (r) => localDate(r.recorded_at),
-        );
+        const allLocalDates = allTurns.map((r) => localDate(r.recorded_at));
         const days = new Set(allLocalDates).size || 1;
 
         document.getElementById("header-meta").textContent =
@@ -2037,16 +2242,7 @@
           .join("");
 
         // Daily cost breakdown chart (dollars per cost category)
-        const dailyRows = query(`
-    SELECT t.recorded_at,
-           COALESCE(m.model_key, t.model) as model,
-           t.input_tokens, t.output_tokens,
-           t.cache_read_tokens, t.cache_creation_tokens,
-           m.input_price_per_mtok, m.output_price_per_mtok,
-           m.cache_read_price_per_mtok, m.cache_creation_price_per_mtok
-    FROM turns t
-    LEFT JOIN models m ON m.id = t.model_id
-    ${twt} ORDER BY t.recorded_at`);
+        const dailyRows = allTurns.map((r) => ({ ...r }));
         const singleDay = isSingleDay();
         dailyRows.forEach((r) => {
           r.day = localDate(r.recorded_at);
@@ -2338,57 +2534,8 @@
           },
         });
 
-        // Top tools — with per-tool token breakdown from parent turns.
-        // Step 1: get call counts per tool.
-        // Step 2: for each tool, sum tokens from DISTINCT turns that used it
-        //         (avoids double-counting when a turn has multiple calls to the same tool).
-        const toolCounts = query(`
-    SELECT tc.tool_name, COUNT(*) as n
-    FROM tool_calls tc
-    ${toolsWhere()} AND tc.tool_name IS NOT NULL
-    GROUP BY tc.tool_name ORDER BY n DESC LIMIT 15`);
-
-        // Build per-tool token sums and cost from the distinct turns that used each
-        // tool. We pull each contributing turn's own tokens + stored pricing and
-        // reduce with costOf, so the cost respects every turn's actual model rather
-        // than pricing the whole aggregate at one tier.
-        const tools = toolCounts.map((tc) => {
-          const name = tc.tool_name.replace(/'/g, "''");
-          const turnRows = query(`
-      SELECT t.input_tokens, t.output_tokens, t.cache_read_tokens, t.cache_creation_tokens,
-             COALESCE(m.model_key, t.model) as model,
-             m.input_price_per_mtok, m.output_price_per_mtok,
-             m.cache_read_price_per_mtok, m.cache_creation_price_per_mtok
-      FROM turns t
-      LEFT JOIN models m ON m.id = t.model_id
-      WHERE t.id IN (
-        SELECT DISTINCT (
-          SELECT sub.id FROM turns sub
-          WHERE sub.session_id = tc2.session_id
-            AND CAST(REPLACE(sub.turn_id, 'turn-', '') AS INTEGER)
-                <= CAST(REPLACE(tc2.turn_id, 'turn-', '') AS INTEGER)
-          ORDER BY CAST(REPLACE(sub.turn_id, 'turn-', '') AS INTEGER) DESC
-          LIMIT 1
-        ) FROM tool_calls tc2
-        ${toolsWhere().replaceAll("tc.recorded_at", "tc2.recorded_at")}
-        AND tc2.tool_name = '${name}'
-      )`);
-          const agg = {
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            _cost: 0,
-          };
-          turnRows.forEach((r) => {
-            agg.input_tokens += r.input_tokens || 0;
-            agg.output_tokens += r.output_tokens || 0;
-            agg.cache_read_tokens += r.cache_read_tokens || 0;
-            agg.cache_creation_tokens += r.cache_creation_tokens || 0;
-            agg._cost += costOf(r);
-          });
-          return { ...tc, ...agg };
-        });
+        // Top tools, with the tokens and cost of the turns that used each one.
+        const tools = computeToolRows(allTurns);
 
         // Chart series colors: under a custom theme the palette follows the
         // y-axis display order (tools arrive sorted by call count, so the
@@ -2448,6 +2595,7 @@
                       `Cache Read: ${fmt(t.cache_read_tokens)}`,
                       `Cache Create: ${fmt(t.cache_creation_tokens)}`,
                       `Cost: ${usd(t._cost)}`,
+                      ...(t.partial ? ["Tokens and cost leave out purged turns"] : []),
                     ];
                   },
                 },
@@ -2527,11 +2675,15 @@
            SUM(t.cache_creation_tokens) as cache_creation_tokens,
            MAX(t.cwd) as cwd,
            MAX(t.git_branch) as git_branch,
+           MAX(t.machine_id) as machine_id,
            MAX(COALESCE(m.model_key, t.model)) as model
     FROM turns t
     LEFT JOIN models m ON m.id = t.model_id
     ${twt} GROUP BY t.session_id ORDER BY first_turn DESC`);
-        sessions.forEach((s) => (s._cost = costBySession[s.session_id] || 0));
+        sessions.forEach((s) => {
+          s._cost = costBySession[s.session_id] || 0;
+          s.machine = machineName(s.machine_id);
+        });
         lastSessionData = sessions;
         renderSessionTable();
 
@@ -2539,20 +2691,19 @@
         const turns = query(`
     SELECT t.session_id, t.turn_id, t.recorded_at, t.stop_reason,
            t.input_tokens, t.output_tokens, t.cache_read_tokens,
-           t.cache_creation_tokens, t.cwd, t.git_branch,
+           t.cache_creation_tokens, t.cwd, t.git_branch, t.machine_id, t.tool_counts,
            COALESCE(m.model_key, t.model) as model,
            m.input_price_per_mtok, m.output_price_per_mtok,
-           m.cache_read_price_per_mtok, m.cache_creation_price_per_mtok,
-           COUNT(tc.id) as tool_calls,
-           GROUP_CONCAT(tc.tool_name, ', ') as tools_used
+           m.cache_read_price_per_mtok, m.cache_creation_price_per_mtok
     FROM turns t
     LEFT JOIN models m ON m.id = t.model_id
-    LEFT JOIN tool_calls tc ON tc.turn_pk = t.id
-    ${turnsWhere().replaceAll("recorded_at", "t.recorded_at")}
-    GROUP BY t.id ORDER BY t.recorded_at DESC LIMIT 50`);
-        turns.forEach((t) => (t._cost = costOf(t)));
+    ${twt} ORDER BY t.recorded_at DESC LIMIT 50`);
+        turns.forEach((t) => {
+          t._cost = costOf(t);
+          t.machine = machineName(t.machine_id);
+          t.tool_calls = toolCountsOf(t).reduce((sum, [, n]) => sum + n, 0);
+        });
         lastTurnData = turns;
-        lastAllTurns = allTurns;
         renderActiveTable();
       }
 
@@ -2621,7 +2772,7 @@
           });
         if (DB) DB.close();
         DB = new sqlJs.Database(new Uint8Array(arrayBuffer));
-        ensureDbSchema();
+        prepareDb();
         await Promise.all([loadPricing(), applyTheme()]);
         lastRenderAt = Date.now(); // first paint counts as a render
         document.getElementById("drop-zone").style.display = "none";
@@ -2680,6 +2831,10 @@
         },
       });
 
+      document.getElementById("version-banner").addEventListener("click", () => {
+        meshIndicator.click();
+      });
+
       document.getElementById("date-slicer").addEventListener("click", (e) => {
         const btn = e.target.closest("button[data-range]");
         if (!btn) return;
@@ -2692,6 +2847,12 @@
           .forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         saveSlicer();
+        if (DB) render();
+      });
+
+      document.getElementById("machine-picker").addEventListener("change", (e) => {
+        selectedMachine = e.target.value;
+        localStorage.setItem("ctud_machine", selectedMachine);
         if (DB) render();
       });
 
@@ -2889,6 +3050,7 @@
             });
           if (DB) DB.close();
           DB = new sqlJs.Database(new Uint8Array(await resp.arrayBuffer()));
+          prepareDb();
           render();
         } catch {}
       }
@@ -3178,9 +3340,44 @@
         }
       }
 
+      // Says which machines are not syncing and which of them to update.
+      function versionWarningText(warning) {
+        if (!warning) return "";
+        const name = (p) => p.name || p.address || "an unknown machine";
+        const withVersion = (label, version) =>
+          `${label} (${version ? "v" + version : "version unknown"})`;
+        const parts = [];
+        const others = warning.peers.filter((p) => p.reason === "version");
+        if (others.length) {
+          const self = warning.this_machine;
+          const outdated = [
+            ...(self.needs_update ? [withVersion("this machine", self.version)] : []),
+            ...others.filter((p) => p.needs_update).map((p) => withVersion(name(p), p.version)),
+          ];
+          parts.push(
+            `Not syncing with ${others.map(name).join(", ")}: all machines in a mesh must run the same Drachometer version. ` +
+              (outdated.length
+                ? `Update needed on ${outdated.join(", ")}. The newest version in this mesh is v${warning.newest_version}.`
+                : "Install the same release on each of them."),
+          );
+        }
+        warning.peers
+          .filter((p) => p.reason === "same_machine_id")
+          .forEach((p) =>
+            parts.push(
+              `Not syncing with ${name(p)}: it has the same machine ID as this machine, so one is probably a clone of the other. Run "python drachometer_mesh.py new-machine-id" on one of them, then restart its dashboard server.`,
+            ),
+          );
+        return parts.join(" ");
+      }
+
       function updateMeshIndicator(status) {
         meshUI.status = status;
         const enabled = status && status.available !== false && status.enabled;
+        const warning = enabled ? versionWarningText(status.version_warning) : "";
+        const banner = document.getElementById("version-banner");
+        banner.textContent = warning && `\u26a0 ${warning}`;
+        banner.style.display = warning ? "block" : "none";
         if (!enabled) {
           meshIndicator.classList.remove("visible");
           return;
@@ -3192,8 +3389,11 @@
         const peers = document.getElementById("mesh-peers");
         dot.classList.toggle("connected", !!status.connected);
         sync.classList.toggle("active", !!status.syncing);
-        outcome.classList.remove("ok", "fail");
-        if (status.last_sync_ok === true) {
+        outcome.classList.remove("ok", "fail", "warn");
+        if (warning) {
+          outcome.textContent = "\u26a0";
+          outcome.classList.add("warn");
+        } else if (status.last_sync_ok === true) {
           outcome.textContent = "\u2713";
           outcome.classList.add("ok");
         } else if (status.last_sync_ok === false) {
@@ -3509,6 +3709,9 @@
           )}</p>`;
         }
 
+        const versionWarning = s.enabled ? versionWarningText(s.version_warning) : "";
+        if (versionWarning) html += `<p class="mesh-msg error">${esc(versionWarning)}</p>`;
+
         // Current mesh panel + one-click share string.
         if (s.enabled) {
           const shareString = `${s.mesh_id || ""} ${s.advertise || ""}`.trim();
@@ -3554,8 +3757,8 @@
             html += `<ul class="mesh-list">${peers
               .map(
                 (p) =>
-                  `<li><span>${esc(p.advertise || "")}</span><span class="muted">${esc(
-                    (p.node_id || "").slice(0, 12),
+                  `<li><span>${esc(p.name || (p.node_id || "").slice(0, 12))}</span><span class="muted">${esc(
+                    p.advertise || "",
                   )}</span></li>`,
               )
               .join("")}</ul>`;
@@ -3819,6 +4022,7 @@
               `https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.12.0/${f}`,
           });
           DB = new sqlJs.Database(new Uint8Array(await resp.arrayBuffer()));
+          prepareDb();
           await Promise.all([loadPricing(), applyTheme()]);
           lastRenderAt = Date.now(); // first paint counts as a render
           document.getElementById("drop-zone").style.display = "none";

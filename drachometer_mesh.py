@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
 """Mesh replication for drachometer (phase 1).
 
-Append-only, event-sourced replication for trusted LAN/VM networks. Every local
-write to ``turns`` or ``tool_calls`` emits an immutable event into an ``oplog``
-table, keyed by a *content hash* so applying the same event any number of times
-is a no-op. Nodes gossip over plain stdlib HTTP using pull-based anti-entropy
-(compare per-origin digests, fetch the events you are missing): no broker, no
-third-party dependencies. Every round, each node also re-announces itself to
-every peer it knows (a heartbeat) and, once a peer has been unreachable for a
-few rounds, rescans the subnet it used to live on -- together these recover a
-peer whose address changed, whichever side can still reach the other.
+Append-only, event-sourced replication for trusted LAN/VM networks. Every
+recorded turn emits an immutable event into an ``oplog`` table, keyed by a
+*content hash* so applying the same event any number of times is a no-op. Nodes
+gossip over plain stdlib HTTP using pull-based anti-entropy (compare per-origin
+digests, fetch the events you are missing): no broker, no third-party
+dependencies. Every round, each node also re-announces itself to every peer it
+knows (a heartbeat) and, once a peer has been unreachable for a few rounds,
+rescans the subnet it used to live on -- together these recover a peer whose
+address changed, whichever side can still reach the other.
+
+What travels: turns (with the machine they ran on and a count per tool), each
+machine's hourly totals, and machine names. Totals survive retention purges, so
+all-time numbers agree on every node however long each one keeps its detail.
+Tool inputs and outputs never leave the machine that produced them.
+
+Versions: nodes only sync when they run exactly the same release. Each request
+carries the sender's version, a missing one counts as incompatible, and the
+dashboard names the machines that need updating.
 
 Threat model: the LAN is assumed to be physically secure, with no untrusted
 endpoints allowed to connect to it. There is no authentication and no TLS, so
@@ -71,6 +80,7 @@ from drachometer_common import (  # noqa: F401  (re-exported for hook/installer/
     MODEL_TIER_PRICING,
     ensure_model_row,
     infer_model_attributes,
+    is_synthetic_session,
 )
 
 CLAUDE_DIR = Path.home() / ".claude"
@@ -78,10 +88,12 @@ DB_PATH = CLAUDE_DIR / "drachometer.db"
 CONFIG_PATH = CLAUDE_DIR / "drachometer-mesh.json"
 LOG_PATH = CLAUDE_DIR / "drachometer-mesh.log"
 
-SCHEMA_VERSION = 1          # replication payload/protocol version (handshake-checked)
+SCHEMA_VERSION = 2          # replication payload/protocol version (handshake-checked)
+VERSION_HEADER = "X-Drachometer-Version"
 DEFAULT_PORT = 9874
 DEFAULT_SYNC_INTERVAL = 15  # seconds between gossip rounds
 FETCH_BATCH = 200           # max event ids fetched per request
+TOTALS_BATCH = 500          # max hourly totals fetched per request
 DEFAULT_LOG_LEVEL = "info"
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_RETRY_BACKOFF_SECONDS = 2.0
@@ -97,6 +109,7 @@ PROPAGATION_WINDOW = 15         # rolling window of records for mean propagation
 PEER_ACTIVE_TTL = 45            # seconds a peer stays "active" after last successful contact
 PEER_FAIL_THRESHOLD = 3         # consecutive sync failures before a peer is "dark"
 REDISCOVERY_COOLDOWN_SECONDS = 300  # min gap between rediscovery scans for the same dark peer
+REFUSED_PEER_TTL = 600          # seconds a refused peer stays in the warning after last contact
 
 # Serializes oplog application *within* this process; WAL + busy_timeout handle
 # cross-process contention (the hook writes from a separate process).
@@ -123,7 +136,8 @@ _RUNTIME_LOCK = threading.RLock()
 _RUNTIME: dict = {
     "server": None,             # the live _ThreadingHTTPServer, if any
     "stop_event": None,         # threading.Event used to stop the gossip daemon
-    "app_version": "",
+    "app_version": common.APP_VERSION,
+    "refused_peers": {},        # node_id or address -> why we do not sync with it
     "started_at": None,         # epoch seconds when the current mesh came up
     "syncing": False,           # True while a gossip round is in flight
     "last_sync_ok": None,       # bool | None -- outcome of the most recent round
@@ -193,7 +207,7 @@ def normalize_config(cfg: dict | None) -> dict | None:
     normalized.setdefault("enabled", False)
     normalized.setdefault("mesh_id", None)
     normalized.setdefault("node_id", None)
-    normalized.setdefault("schema_version", SCHEMA_VERSION)
+    normalized["schema_version"] = SCHEMA_VERSION  # a property of the code, not a setting
     normalized.setdefault("listen_host", "0.0.0.0")
     normalized.setdefault("listen_port", DEFAULT_PORT)
     normalized.setdefault("advertise_host", None)
@@ -307,14 +321,8 @@ CREATE TABLE IF NOT EXISTS oplog_compacted (
 def ensure_schema(conn: sqlite3.Connection) -> None:
     """Create the oplog, mesh metadata, and the tool_calls.uid identity if absent."""
     conn.executescript(OPLOG_SCHEMA)
-    conn.execute(
-        "INSERT OR IGNORE INTO mesh_meta(key, value) VALUES ('schema_version', ?)",
-        (str(SCHEMA_VERSION),),
-    )
-    conn.execute(
-        "UPDATE mesh_meta SET value = ? WHERE key = 'schema_version' AND value IS NULL",
-        (str(SCHEMA_VERSION),),
-    )
+    common.ensure_machine_schema(conn)
+    common.set_meta(conn, "schema_version", str(SCHEMA_VERSION))
     has_tool_calls = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_calls'"
     ).fetchone()
@@ -354,7 +362,7 @@ def reset_metrics() -> None:
 def collect_health_metrics(cfg: dict | None = None, db_path: Path | None = None) -> dict:
     cfg = normalize_config(cfg or load_config() or {}) or {}
     peers = cfg.get("peers") or []
-    reachable = 0
+    reachable = incompatible = 0
     mesh_id = cfg.get("mesh_id")
     for peer in peers:
         if not mesh_id:
@@ -363,18 +371,20 @@ def collect_health_metrics(cfg: dict | None = None, db_path: Path | None = None)
             hello = _get_json(peer, _mesh_path("/mesh/hello", mesh_id), timeout=1.0)
         except Exception:
             continue
-        if not hello.get("ok"):
-            continue
-        reachable += 1
+        if hello.get("ok") and not _same_version(hello):
+            incompatible += 1
+        elif hello.get("ok"):
+            reachable += 1
     with _db(db_path) as conn:
         ensure_schema(conn)
         counts = local_origin_counts(conn)
     with _METRICS_LOCK:
         metrics = dict(_METRICS)
     metrics["peer_reachability"] = {"reachable": reachable, "total": len(peers)}
+    metrics["incompatible_peers"] = incompatible
     metrics["oplog_event_count"] = sum(counts.values())
     metrics["oplog_origin_count"] = len(counts)
-    metrics["schema_version"] = cfg.get("schema_version", SCHEMA_VERSION)
+    metrics["schema_version"] = SCHEMA_VERSION
     metrics["retention_days"] = cfg.get("retention_days", DEFAULT_RETENTION_DAYS)
     metrics["retention_keep_per_origin"] = cfg.get("retention_keep_per_origin", DEFAULT_RETENTION_KEEP_PER_ORIGIN)
     metrics["compression_enabled"] = bool(cfg.get("compress_payloads", DEFAULT_COMPRESS_PAYLOADS))
@@ -391,7 +401,9 @@ def collect_health_metrics(cfg: dict | None = None, db_path: Path | None = None)
         metrics["conflicts"] / max(1, metrics["oplog_event_count"]), 3
     ) if metrics.get("oplog_event_count") else 0.0
     metrics["alert"] = "ok"
-    if metrics["failed_sync_attempts"]:
+    if incompatible:
+        metrics["alert"] = "peers run a different version"
+    elif metrics["failed_sync_attempts"]:
         metrics["alert"] = "sync failures detected"
     elif metrics["peer_reachability"]["total"] and metrics["peer_reachability"]["reachable"] < metrics["peer_reachability"]["total"]:
         metrics["alert"] = "unreachable peers"
@@ -429,6 +441,8 @@ def emit_event(conn: sqlite3.Connection, origin_node: str, entity: str, payload:
     Content-addressed: re-emitting identical content is a harmless no-op, so
     callers never need to deduplicate. Does not commit (the caller owns the
     transaction so the base-table write and its event are atomic).
+    ``created_at`` is when the usage happened, so an event and the turn it
+    describes age out together on every node.
     """
     canonical = _canonical(payload)
     eid = event_id_for(entity, canonical)
@@ -436,7 +450,8 @@ def emit_event(conn: sqlite3.Connection, origin_node: str, entity: str, payload:
         """INSERT OR IGNORE INTO oplog
                (event_id, origin_node, lamport, created_at, entity, op, payload)
            VALUES (?, ?, ?, ?, ?, 'upsert', ?)""",
-        (eid, origin_node, _next_lamport(conn), datetime.now(timezone.utc).isoformat(),
+        (eid, origin_node, _next_lamport(conn),
+         payload.get("recorded_at") or datetime.now(timezone.utc).isoformat(),
          entity, canonical),
     )
     return eid
@@ -456,71 +471,68 @@ def turn_payload(row: dict) -> dict:
         "cwd": row.get("cwd"),
         "git_branch": row.get("git_branch"),
         "model_key": row.get("model_key"),
+        "machine_id": row.get("machine_id"),
+        "tool_counts": row.get("tool_counts") or "{}",
+        "session_start": 1 if row.get("session_start") else 0,
     }
-
-
-def tool_call_payload(row: dict) -> dict:
-    return {
-        "uid": row.get("uid"),
-        "session_id": row.get("session_id"),
-        "turn_id": row.get("turn_id"),
-        "recorded_at": row.get("recorded_at"),
-        "tool_name": row.get("tool_name"),
-        "tool_input": row.get("tool_input"),
-        "exit_code": row.get("exit_code"),
-        "error": row.get("error"),
-    }
-
-
-def is_synthetic_session(session_id: str | None) -> bool:
-    """True for reserved test/internal session ids (e.g. '__install_test__').
-
-    Real Claude Code session ids are UUIDs; this dunder convention lets any
-    smoke test or manual debugging probe opt out of replication just by naming
-    its session_id this way. Checked both when emitting (so this node never
-    replicates one out) and when projecting an incoming event (so a synthetic
-    id already sitting in a peer's oplog -- or this node's own history -- can
-    never be materialized into turns/tool_calls, no matter how many times it
-    gets synced).
-    """
-    session_id = session_id or ""
-    return session_id.startswith("__") and session_id.endswith("__")
 
 
 # --------------------------------------------------------------------------- #
 # Event application (idempotent projection into base tables)
 # --------------------------------------------------------------------------- #
+def _turn_rank(recorded_at, machine_id, tool_counts, canonical: str) -> tuple:
+    """Order competing versions of one turn the same way on every node: the
+    latest recording wins, then the one that counted more tool calls."""
+    calls = sum(common.decode_tool_counts(tool_counts).values())
+    return (recorded_at or "", bool(machine_id), calls, canonical)
+
+
+_TURN_QUERY = """
+    SELECT t.session_id, t.turn_id, t.recorded_at, t.stop_reason,
+           t.input_tokens, t.output_tokens, t.cache_read_tokens,
+           t.cache_creation_tokens, t.cwd, t.git_branch, t.machine_id,
+           t.tool_counts, t.session_start, m.model_key
+    FROM turns t LEFT JOIN models m ON t.model_id = m.id"""
+
+
+def _turn_rows(conn: sqlite3.Connection, where: str = "", params: tuple = ()) -> list[dict]:
+    cur = conn.execute(f"{_TURN_QUERY} {where}", params)
+    names = [c[0] for c in cur.description]
+    return [dict(zip(names, row)) for row in cur.fetchall()]
+
+
 def _project_turn(conn: sqlite3.Connection, p: dict) -> bool:
     if is_synthetic_session(p.get("session_id")):
         return False
-    model_id = ensure_model_row(conn, p.get("model_key"))
-    existing = conn.execute(
-        "SELECT recorded_at FROM turns WHERE session_id = ? AND turn_id = ?",
-        (p.get("session_id"), p.get("turn_id")),
-    ).fetchone()
-    if existing and existing[0] and p.get("recorded_at") and existing[0] > p.get("recorded_at"):
-        _record_metric("conflicts")
-        log(
-           "turn conflict suppressed by deterministic LWW rule",
-           level="warning",
-           event="conflict",
-           entity="turn",
-           session_id=p.get("session_id"),
-           turn_id=p.get("turn_id"),
-        )
-        return False
-    # Last-writer-wins on recorded_at: only overwrite an existing turn when the
-    # incoming event is at least as recent (sessions are single-node, so this
-    # only matters for the rare re-log of the same (session_id, turn_id)).
+    p = turn_payload(p)
+    held = _turn_rows(conn, "WHERE t.session_id = ? AND t.turn_id = ?",
+                      (p["session_id"], p["turn_id"]))
+    if held:
+        ours = turn_payload(held[0])
+        rank_ours = _turn_rank(ours["recorded_at"], ours["machine_id"], ours["tool_counts"],
+                               _canonical(ours))
+        if rank_ours >= _turn_rank(p["recorded_at"], p["machine_id"], p["tool_counts"],
+                                   _canonical(p)):
+            if ours["recorded_at"] > p["recorded_at"]:
+                _record_metric("conflicts")
+                log(
+                    "turn conflict suppressed by deterministic LWW rule",
+                    level="warning",
+                    event="conflict",
+                    entity="turn",
+                    session_id=p["session_id"],
+                    turn_id=p["turn_id"],
+                )
+            return False
     conn.execute(
         """INSERT INTO turns (
                session_id, turn_id, recorded_at, stop_reason,
                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-               cwd, git_branch, model_id
+               cwd, git_branch, model_id, machine_id, tool_counts, session_start
            ) VALUES (
                :session_id, :turn_id, :recorded_at, :stop_reason,
                :input_tokens, :output_tokens, :cache_read_tokens, :cache_creation_tokens,
-               :cwd, :git_branch, :model_id
+               :cwd, :git_branch, :model_id, :machine_id, :tool_counts, :session_start
            )
            ON CONFLICT(session_id, turn_id) DO UPDATE SET
                recorded_at           = excluded.recorded_at,
@@ -531,43 +543,13 @@ def _project_turn(conn: sqlite3.Connection, p: dict) -> bool:
                cache_creation_tokens = excluded.cache_creation_tokens,
                cwd                   = excluded.cwd,
                git_branch            = excluded.git_branch,
-               model_id              = excluded.model_id
-           WHERE excluded.recorded_at >= turns.recorded_at""",
-        {**p, "model_id": model_id},
+               model_id              = excluded.model_id,
+               machine_id            = excluded.machine_id,
+               tool_counts           = excluded.tool_counts,
+               session_start         = excluded.session_start""",
+        {**p, "model_id": ensure_model_row(conn, p["model_key"])},
     )
     return True
-
-
-def _project_tool_call(conn: sqlite3.Connection, p: dict) -> bool:
-    if is_synthetic_session(p.get("session_id")):
-        return False
-    # Resolve the local turn primary key from the global natural key. May be
-    # NULL if the parent turn has not replicated yet; queries can still join on
-    # (session_id, turn_id), which is carried on every tool_call row.
-    turn_pk = conn.execute(
-        "SELECT id FROM turns WHERE session_id = ? AND turn_id = ?",
-        (p.get("session_id"), p.get("turn_id")),
-    ).fetchone()
-    uid = p.get("uid")
-    if uid:
-        existing = conn.execute("SELECT 1 FROM tool_calls WHERE uid = ?", (uid,)).fetchone()
-        if existing:
-           _record_metric("dedupes")
-           log("tool_call duplicate suppressed", level="debug", event="dedupe", entity="tool_call", uid=uid)
-           return False
-    cur = conn.execute(
-        """INSERT INTO tool_calls (
-               uid, turn_pk, session_id, turn_id, recorded_at,
-               tool_name, tool_input, exit_code, error
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(uid) DO NOTHING""",
-        (
-           p.get("uid"), turn_pk[0] if turn_pk else None,
-           p.get("session_id"), p.get("turn_id"), p.get("recorded_at"),
-           p.get("tool_name"), p.get("tool_input"), p.get("exit_code"), p.get("error"),
-        ),
-    )
-    return cur.rowcount > 0
 
 
 def _reject_event(ev, reason: str) -> bool:
@@ -583,12 +565,10 @@ def _reject_event(ev, reason: str) -> bool:
     return False
 
 
-# NOT NULL string keys each entity's projection inserts. Values beyond these
-# (token counts, optional text fields) only need to be JSON scalars to be
-# storable/projectable.
+# String keys an event of each entity must carry. Anything else only needs to be
+# a JSON scalar to be storable. Entities not listed here are refused.
 _PAYLOAD_REQUIRED_STR: dict[str, set[str]] = {
-    "turn": {"session_id", "turn_id", "recorded_at"},
-    "tool_call": {"session_id", "turn_id", "recorded_at"},
+    "turn": {"session_id", "turn_id", "recorded_at", "machine_id"},
 }
 _SCALAR_TYPES = (str, int, float, bool)
 
@@ -601,11 +581,8 @@ def _payload_is_well_typed(entity: str, payload: dict) -> bool:
     string raises deep inside the sqlite write and used to roll back the whole
     sync batch. Scalars-only, plus the NOT NULL string keys ``entity`` needs.
     """
-    required = _PAYLOAD_REQUIRED_STR.get(entity)
-    if required is not None:
-        for key in required:
-            if not isinstance(payload.get(key), str):
-                return False
+    if not all(isinstance(payload.get(key), str) for key in _PAYLOAD_REQUIRED_STR[entity]):
+        return False
     return all(
         isinstance(value, _SCALAR_TYPES) or value is None
         for value in payload.values()
@@ -652,8 +629,12 @@ def apply_event(conn: sqlite3.Connection, ev: dict) -> bool:
         return _reject_event(ev, "missing origin_node")
     if event_id != event_id_for(entity, _canonical(payload)):
         return _reject_event(ev, "event_id does not match payload hash")
+    if entity not in _PAYLOAD_REQUIRED_STR:
+        return _reject_event(ev, "unknown entity")
     if not _payload_is_well_typed(entity, payload):
         return _reject_event(ev, "payload field types invalid")
+    if payload["machine_id"] != origin_node:
+        return _reject_event(ev, "origin_node is not the machine that recorded the turn")
     canonical = _canonical(payload)
     cur = conn.execute(
         """INSERT OR IGNORE INTO oplog
@@ -674,14 +655,11 @@ def apply_event(conn: sqlite3.Connection, ev: dict) -> bool:
         return False
     projected = True
     try:
-        if entity == "turn":
-            projected = _project_turn(conn, payload)
-        elif entity == "tool_call":
-            projected = _project_tool_call(conn, payload)
+        projected = _project_turn(conn, payload)
     except Exception as exc:
         # One bad event must not roll back the whole sync batch: the oplog
         # insert above stands (so the event is never re-fetched), only the
-        # projection into turns/tool_calls is skipped.
+        # projection into turns is skipped.
         log(
             "event projection failed; kept in oplog, projection skipped",
             level="warning",
@@ -738,7 +716,7 @@ _SETTLED: dict[tuple[str, str, str], tuple[str, str | None]] = {}
 # would otherwise re-feed (and re-project) purged history on the next gossip
 # round. compact_oplog() does not use it: compaction trims only the oplog, so
 # old events this node has never seen must still be accepted.
-COMPACTION_WATERMARK_KEY = "compaction_watermark"
+COMPACTION_WATERMARK_KEY = common.PURGED_BEFORE_KEY
 
 
 def compaction_watermark(conn: sqlite3.Connection) -> str | None:
@@ -768,104 +746,280 @@ def record_compaction_watermark(conn: sqlite3.Connection, cutoff: str) -> None:
 # representation so it can replicate.
 # --------------------------------------------------------------------------- #
 def backfill(conn: sqlite3.Connection, origin_node: str) -> int:
-    """Synthesize events for every existing local turn/tool_call. Idempotent."""
+    """Synthesize an event for every turn in the database. Idempotent.
+
+    Turns that do not say which machine they ran on are taken to be
+    ``origin_node``'s; all others keep their own machine as the origin.
+    """
     ensure_schema(conn)
-    emitted = 0
-    for row in conn.execute(
-        """SELECT t.session_id, t.turn_id, t.recorded_at, t.stop_reason,
-                  t.input_tokens, t.output_tokens, t.cache_read_tokens,
-                  t.cache_creation_tokens, t.cwd, t.git_branch, m.model_key
-           FROM turns t LEFT JOIN models m ON t.model_id = m.id"""
-    ).fetchall():
-        keys = ["session_id", "turn_id", "recorded_at", "stop_reason",
-                "input_tokens", "output_tokens", "cache_read_tokens",
-                "cache_creation_tokens", "cwd", "git_branch", "model_key"]
-        emit_event(conn, origin_node, "turn", turn_payload(dict(zip(keys, row))))
-        emitted += 1
-    conn.execute(
-        "UPDATE tool_calls SET uid = lower(hex(randomblob(16))) WHERE uid IS NULL OR uid = ''"
-    )
-    for row in conn.execute(
-        """SELECT uid, session_id, turn_id, recorded_at, tool_name, tool_input,
-                  exit_code, error FROM tool_calls"""
-    ).fetchall():
-        keys = ["uid", "session_id", "turn_id", "recorded_at", "tool_name",
-                "tool_input", "exit_code", "error"]
-        emit_event(conn, origin_node, "tool_call", tool_call_payload(dict(zip(keys, row))))
-        emitted += 1
+    common.assign_machine_ids(conn, origin_node)
+    turns = [row for row in _turn_rows(conn) if not is_synthetic_session(row["session_id"])]
+    for row in turns:
+        emit_event(conn, row["machine_id"], "turn", turn_payload(row))
     conn.commit()
-    return emitted
+    return len(turns)
+
+
+def upgrade_oplog(conn: sqlite3.Connection, node_id: str) -> int:
+    """Replace events from releases up to 0.0.5, which did not say which
+    machine a turn ran on and carried full tool inputs. Returns events emitted."""
+    outdated = "entity <> 'turn' OR payload NOT LIKE '%\"machine_id\":%'"
+    if not conn.execute(f"SELECT 1 FROM oplog WHERE {outdated} LIMIT 1").fetchone():
+        return 0
+    common.assign_machine_ids(conn, node_id)  # reads the old events, so before the delete
+    conn.execute(f"DELETE FROM oplog WHERE {outdated}")
+    conn.execute("DELETE FROM oplog_compacted")
+    return backfill(conn, node_id)
 
 
 def import_database(conn: sqlite3.Connection, other_db: Path, label: str | None) -> int:
     """Merge records from an independently-created database into this one.
 
-    If the foreign database already has an oplog (it was mesh-enabled), its
-    events are applied verbatim, preserving their original origins. Otherwise we
-    synthesize events from its turns/tool_calls under a stable synthetic origin
-    so re-importing the same file stays idempotent.
+    Works on an upgraded in-memory copy, so a database from any release will do
+    and the file itself is never changed. Rows that do not say which machine
+    they came from get ``label`` (or a stable id derived from the path), which
+    keeps re-importing the same file idempotent. Returns the new turns.
     """
     ensure_schema(conn)
+    fallback = label or f"import-{hashlib.sha256(str(other_db.resolve()).encode()).hexdigest()[:8]}"
+    copy = sqlite3.connect(":memory:")
     src = sqlite3.connect(f"file:{other_db}?mode=ro", uri=True)
     try:
+        src.backup(copy)
+    finally:
+        src.close()
+    try:
+        common.ensure_base_schema(copy)
+        owner = common.get_meta(copy, common.LOCAL_MACHINE_KEY) or fallback
+        common.assign_machine_ids(copy, owner)
+        for machine_id, name, updated_at in copy.execute("SELECT * FROM machines").fetchall():
+            common.record_machine_name(conn, machine_id, name, updated_at)
         applied = 0
-        has_oplog = src.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='oplog'"
-        ).fetchone()
-        if has_oplog:
-            cols = "event_id, origin_node, lamport, created_at, entity, op, payload"
-            with _APPLY_LOCK:
-                for row in src.execute(f"SELECT {cols} FROM oplog").fetchall():
-                    ev = dict(zip(cols.replace(" ", "").split(","), row))
-                    if apply_event(conn, ev):
-                        applied += 1
-                conn.commit()
-            return applied
-
-        # No oplog: derive a stable synthetic origin for the foreign rows.
-        origin = label or f"import-{hashlib.sha256(str(other_db.resolve()).encode()).hexdigest()[:8]}"
-        src_model = {
-            mid: key for mid, key in src.execute("SELECT id, model_key FROM models")
-        } if src.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='models'"
-        ).fetchone() else {}
         with _APPLY_LOCK:
-            for row in src.execute(
-                """SELECT session_id, turn_id, recorded_at, stop_reason, input_tokens,
-                          output_tokens, cache_read_tokens, cache_creation_tokens,
-                          cwd, git_branch, model_id FROM turns"""
-            ).fetchall():
-                keys = ["session_id", "turn_id", "recorded_at", "stop_reason",
-                        "input_tokens", "output_tokens", "cache_read_tokens",
-                        "cache_creation_tokens", "cwd", "git_branch", "model_id"]
-                d = dict(zip(keys, row))
-                d["model_key"] = src_model.get(d.pop("model_id"))
-                p = turn_payload(d)
+            for row in _turn_rows(copy):
+                if is_synthetic_session(row["session_id"]):
+                    continue
+                payload = turn_payload(row)
                 before = conn.total_changes
-                emit_event(conn, origin, "turn", p)  # INSERT OR IGNORE
-                if conn.total_changes > before:      # count only new events
-                    applied += 1
-                _project_turn(conn, p)
-            tc_cols = [r[1] for r in src.execute("PRAGMA table_info(tool_calls)")]
-            uid_expr = "uid" if "uid" in tc_cols else "lower(hex(randomblob(16)))"
-            for row in src.execute(
-                f"""SELECT {uid_expr}, session_id, turn_id, recorded_at, tool_name,
-                           tool_input, exit_code, error FROM tool_calls"""
-            ).fetchall():
-                keys = ["uid", "session_id", "turn_id", "recorded_at", "tool_name",
-                        "tool_input", "exit_code", "error"]
-                p = tool_call_payload(dict(zip(keys, row)))
-                if not p["uid"]:
-                    p["uid"] = uuid.uuid4().hex
-                before = conn.total_changes
-                emit_event(conn, origin, "tool_call", p)  # INSERT OR IGNORE
-                if conn.total_changes > before:           # count only new events
-                    applied += 1
-                _project_tool_call(conn, p)
+                emit_event(conn, payload["machine_id"], "turn", payload)
+                applied += conn.total_changes > before
+                _project_turn(conn, payload)
+            _import_tool_calls(conn, copy, owner)
+            local = common.get_meta(conn, common.LOCAL_MACHINE_KEY)
+            totals = copy.execute(
+                f"SELECT {', '.join(common.TOTALS_COLUMNS)} FROM usage_hourly ORDER BY rev").fetchall()
+            for machine_id in {row[0] for row in totals}:
+                _store_totals(conn, machine_id, [r for r in totals if r[0] == machine_id], local,
+                              from_peer=False)
             conn.commit()
         return applied
     finally:
-        src.close()
+        copy.close()
+
+
+def _import_tool_calls(conn: sqlite3.Connection, copy: sqlite3.Connection, owner: str) -> None:
+    """Copy tool-call detail from a database file the user chose to import."""
+    for row_id, uid, session_id, turn_id, *detail, attached_to in copy.execute(
+        """SELECT tc.id, tc.uid, tc.session_id, tc.turn_id, tc.recorded_at, tc.tool_name,
+                  tc.tool_input, tc.exit_code, tc.error, t.turn_id
+           FROM tool_calls tc LEFT JOIN turns t ON t.id = tc.turn_pk"""
+    ).fetchall():
+        uid = uid or hashlib.sha256(f"{owner}:{row_id}:{detail[0]}".encode()).hexdigest()[:32]
+        turn = conn.execute("SELECT id FROM turns WHERE session_id = ? AND turn_id = ?",
+                            (session_id, attached_to)).fetchone()
+        conn.execute(
+            """INSERT INTO tool_calls (uid, session_id, turn_id, recorded_at, tool_name,
+                   tool_input, exit_code, error, turn_pk)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(uid) DO NOTHING""",
+            (uid, session_id, turn_id, *detail, turn[0] if turn else None),
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Hourly totals and machine names
+# --------------------------------------------------------------------------- #
+def totals_revisions(conn: sqlite3.Connection) -> dict[str, int]:
+    return dict(conn.execute("SELECT machine_id, MAX(rev) FROM usage_hourly GROUP BY machine_id"))
+
+
+def _valid_totals_row(row: object, machine_id: str) -> tuple | None:
+    """``row`` as a storable tuple, or None if a peer sent something malformed."""
+    if not isinstance(row, (list, tuple)) or len(row) != len(common.TOTALS_COLUMNS):
+        return None
+    keys, numbers, tools, rev = row[:5], row[5:11], row[11], row[12]
+    if not all(isinstance(v, str) for v in keys) or keys[0] != machine_id:
+        return None
+    if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d", keys[1]):
+        return None
+    if not all(type(v) is int and v >= 0 for v in (*numbers, rev)):
+        return None
+    return (*keys, *numbers, common.encode_tool_counts(common.decode_tool_counts(tools)), rev)
+
+
+def _store_totals(conn: sqlite3.Connection, machine_id: str, rows: list,
+                  local_machine: str | None, from_peer: bool = True) -> None:
+    valid = [r for r in (_valid_totals_row(row, machine_id) for row in rows) if r]
+    if len(valid) < len(rows):
+        log("malformed hourly totals ignored", level="warning", event="totals_rejected",
+            machine_id=machine_id, count=len(rows) - len(valid))
+    if machine_id == local_machine:
+        common.merge_own_totals(conn, machine_id, valid, from_peer)
+    else:
+        for row in valid:
+            common.store_totals_row(conn, row)
+    for model_key in {row[2] for row in valid if row[2]}:
+        ensure_model_row(conn, model_key)  # so the dashboard can price it
+
+
+def _pull_totals(cfg: dict, peer: str, remote_revisions: dict) -> None:
+    """Fetch the hourly totals a peer holds that are newer than ours."""
+    with _db() as conn:
+        ours = totals_revisions(conn)
+    for machine_id, newest in remote_revisions.items():
+        held = ours.get(machine_id, -1)
+        if type(newest) is not int or newest <= held:
+            continue
+        is_own = machine_id == cfg.get("node_id")
+        after, own_rows = -1 if is_own else held, []
+        while True:
+            rows = _get_json(peer, _mesh_path(
+                "/mesh/totals", cfg["mesh_id"], machine=machine_id, after=after)).get("rows") or []
+            if is_own:
+                own_rows += rows
+            else:  # commit page by page: everything up to the last rev is then complete
+                with _APPLY_LOCK, _db() as conn:
+                    _store_totals(conn, machine_id, rows, None)
+            if len(rows) < TOTALS_BATCH or type(rows[-1][-1]) is not int or rows[-1][-1] <= after:
+                break
+            after = rows[-1][-1]
+        if own_rows:
+            with _APPLY_LOCK, _db() as conn:
+                _store_totals(conn, machine_id, own_rows, machine_id)
+
+
+def _store_machine_names(cfg: dict, machines: object) -> None:
+    with _APPLY_LOCK, _db() as conn:
+        for entry in machines if isinstance(machines, list) else []:
+            if isinstance(entry, list) and len(entry) == 3 and all(isinstance(v, str) for v in entry) \
+                    and entry[0] != cfg.get("node_id"):
+                common.record_machine_name(conn, *entry)
+
+
+# --------------------------------------------------------------------------- #
+# Version handshake
+# --------------------------------------------------------------------------- #
+def _current_app_version() -> str:
+    with _RUNTIME_LOCK:
+        return _RUNTIME.get("app_version") or common.APP_VERSION
+
+
+def _same_version(hello: dict) -> bool:
+    ours = _current_app_version()
+    return bool(ours) and hello.get("app_version") == ours \
+        and hello.get("schema_version") == SCHEMA_VERSION
+
+
+def _host_key() -> str:
+    """Tells two computers apart even if one is a clone of the other."""
+    return hashlib.sha256(f"{socket.gethostname()}:{uuid.getnode()}".encode()).hexdigest()[:16]
+
+
+def _refuse_peer(reason: str, address: str | None, hello: dict) -> None:
+    """Remember a peer we will not sync with, for the dashboard's warning."""
+    entry = {
+        "reason": reason,  # "version" or "same_machine_id"
+        "address": address,
+        "node_id": hello.get("node_id"),
+        "name": hello.get("name"),
+        "version": hello.get("app_version") or None,
+        "schema_version": hello.get("schema_version"),
+        "last_seen": time.time(),
+    }
+    with _RUNTIME_LOCK:
+        known = _accept_peer(address, entry["node_id"])  # replace what we knew about it
+        for field in ("address", "node_id", "name", "version", "schema_version"):
+            # Heartbeats from 0.0.5 omit what the same node says when asked.
+            entry[field] = entry[field] or known.get(field)
+        _RUNTIME["refused_peers"][entry["node_id"] or address] = entry
+    log(
+        "refused to sync with peer",
+        level="warning",
+        event="peer_refused",
+        reason=reason,
+        peer=address,
+        remote_version=entry["version"],
+        local_version=_current_app_version(),
+    )
+
+
+def _accept_peer(address: str | None, node_id: str | None) -> dict:
+    """Drop a peer from the refused list; returns its last entry, if any."""
+    known: dict = {}
+    with _RUNTIME_LOCK:
+        refused = _RUNTIME["refused_peers"]
+        for key, entry in list(refused.items()):
+            if (address and entry["address"] == address) or (node_id and entry["node_id"] == node_id):
+                known = refused.pop(key)
+    return known
+
+
+def _version_rank(version: object, schema_version: object) -> tuple:
+    numbers = tuple(int(n) for n in re.findall(r"\d+", str(version or "")))
+    return (bool(version), numbers, schema_version if type(schema_version) is int else 0)
+
+
+def version_warning() -> dict | None:
+    """Which machines keep the mesh from syncing, and which of them (possibly
+    this one) have to be updated. None while everything is compatible."""
+    now = time.time()
+    with _RUNTIME_LOCK:
+        refused = [dict(e) for e in _RUNTIME["refused_peers"].values()
+                   if now - e["last_seen"] <= REFUSED_PEER_TTL]
+    if not refused:
+        return None
+    ours = _current_app_version()
+    outdated = [e for e in refused if e["reason"] == "version"]
+    ranks = [_version_rank(e["version"], e["schema_version"]) for e in outdated]
+    our_rank = _version_rank(ours, SCHEMA_VERSION)
+    newest = max([our_rank, *ranks])
+    for entry, rank in zip(outdated, ranks):
+        entry["needs_update"] = rank < newest
+    refused.sort(key=lambda e: (e["name"] or "", e["address"] or ""))
+    return {
+        "this_machine": {
+            "name": common.machine_identity().get("name"),
+            "version": ours,
+            "needs_update": our_rank < newest,
+        },
+        "newest_version": next(
+            (e["version"] for e, r in zip(outdated, ranks) if r == newest and r > our_rank), ours),
+        "peers": [{k: e.get(k) for k in ("reason", "address", "node_id", "name", "version",
+                                         "needs_update")} for e in refused],
+    }
+
+
+def _handshake_ok(cfg: dict, peer: str, hello: dict) -> bool:
+    """Decide from a peer's hello whether to sync with it."""
+    if not hello.get("ok") and hello.get("mesh_id") != cfg["mesh_id"]:
+        log(
+            "skip peer due to mesh id mismatch",
+            level="warning",
+            event="mesh_mismatch",
+            peer=peer,
+            local_mesh_id=cfg.get("mesh_id"),
+        )
+        return False
+    # v0.0.1 answered without "ok" but did name its mesh, so it gets this far.
+    if hello.get("node_id") == cfg.get("node_id") and hello.get("host"):
+        if hello["host"] == _host_key():
+            return False  # our own address is in the peer list
+        _refuse_peer("same_machine_id", peer, hello)
+        return False
+    if not _same_version(hello):
+        _refuse_peer("version", peer, hello)
+        return False
+    _accept_peer(peer, hello.get("node_id"))
+    return True
 
 
 # --------------------------------------------------------------------------- #
@@ -930,6 +1084,7 @@ def _make_mesh_handler(cfg: dict, registry: _PeerRegistry, app_version: str,
             body = gzip.compress(raw_body) if use_gzip and accepts_gzip else raw_body
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
+            self.send_header(VERSION_HEADER, app_version)
             if use_gzip and accepts_gzip:
                 self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Length", str(len(body)))
@@ -946,6 +1101,16 @@ def _make_mesh_handler(cfg: dict, registry: _PeerRegistry, app_version: str,
             self._send_json({"error": "mesh mismatch"}, status=403)
             return False
 
+        def _require_peer(self, presented_mesh_id: str | None) -> bool:
+            """Same mesh and same release, or the request is refused."""
+            if not self._require_mesh_id(presented_mesh_id):
+                return False
+            if app_version and self.headers.get(VERSION_HEADER) == app_version:
+                return True
+            self._send_json({"error": "version mismatch", "app_version": app_version,
+                             "schema_version": SCHEMA_VERSION}, status=426)
+            return False
+
         def do_GET(self):  # noqa: N802
             path, _, query = self.path.partition("?")
             params = dict(urllib.parse.parse_qsl(query, keep_blank_values=True))
@@ -959,9 +1124,11 @@ def _make_mesh_handler(cfg: dict, registry: _PeerRegistry, app_version: str,
                     "mesh_id_match": bool(
                         presented and presented == cfg.get("mesh_id")
                     ),
-                    "schema_version": int(cfg.get("schema_version", SCHEMA_VERSION)),
+                    "schema_version": SCHEMA_VERSION,
                 })
             elif path == "/mesh/hello":
+                # Always answered, whatever the caller runs: this is how two
+                # nodes find out that their versions differ.
                 if not self._mesh_authorized(params.get("mesh_id")):
                     self._send_json({"ok": False, "mesh_id_match": False})
                     return
@@ -969,23 +1136,43 @@ def _make_mesh_handler(cfg: dict, registry: _PeerRegistry, app_version: str,
                     "ok": True,
                     "mesh_id_match": True,
                     "node_id": cfg["node_id"],
-                    "schema_version": int(cfg.get("schema_version", SCHEMA_VERSION)),
+                    "name": common.machine_identity().get("name"),
+                    "host": _host_key(),
+                    "schema_version": SCHEMA_VERSION,
                     "app_version": app_version,
-                    "migration_note": "upgrade both nodes to the same release and re-run 'python drachometer_mesh.py migrate' if schema versions differ",
                 })
             elif path == "/mesh/digest":
-                if not self._require_mesh_id(params.get("mesh_id")):
+                if not self._require_peer(params.get("mesh_id")):
                     return
                 with _db(db_path) as conn:
                     origins = local_origin_counts(conn)
                     fingerprints = origin_fingerprints(conn)
+                    totals = totals_revisions(conn)
+                    machines = conn.execute(
+                        "SELECT machine_id, name, updated_at FROM machines").fetchall()
                 self._send_json({
                     "schema_version": SCHEMA_VERSION,
                     "origins": origins,
                     "fingerprints": fingerprints,
+                    "totals": totals,
+                    "machines": machines,
                 })
+            elif path == "/mesh/totals":
+                if not self._require_peer(params.get("mesh_id")):
+                    return
+                try:
+                    after = int(params.get("after", -1))
+                except ValueError:
+                    self._send_json({"error": "bad after"}, status=400)
+                    return
+                with _db(db_path) as conn:
+                    rows = conn.execute(
+                        f"SELECT {', '.join(common.TOTALS_COLUMNS)} FROM usage_hourly "
+                        "WHERE machine_id = ? AND rev > ? ORDER BY rev LIMIT ?",
+                        (params.get("machine", ""), after, TOTALS_BATCH)).fetchall()
+                self._send_json({"rows": rows})
             elif path == "/mesh/event-ids":
-                if not self._require_mesh_id(params.get("mesh_id")):
+                if not self._require_peer(params.get("mesh_id")):
                     return
                 origin = params.get("origin", "")
                 # `since` (compaction watermark) lets the requester skip event
@@ -1013,16 +1200,13 @@ def _make_mesh_handler(cfg: dict, registry: _PeerRegistry, app_version: str,
                 self._send_json({"error": "bad json"}, status=400)
                 return
             if path == "/mesh/events":
-                if not self._require_mesh_id(body.get("mesh_id")):
+                if not self._require_peer(body.get("mesh_id")):
                     return
                 ids = body.get("ids") or []
                 qmarks = ",".join("?" * len(ids))
                 events = []
                 if ids:
                     with _db(db_path) as conn:
-                        # ORDER BY lamport: within a batch, a turn event applies
-                        # before the tool_calls that reference it, so the
-                        # projected tool_calls link to their turn via turn_pk.
                         for row in conn.execute(
                             f"""SELECT event_id, origin_node, lamport, created_at,
                                        entity, op, payload
@@ -1037,10 +1221,18 @@ def _make_mesh_handler(cfg: dict, registry: _PeerRegistry, app_version: str,
                             })
                 self._send_json({"events": events})
             elif path == "/mesh/announce":
-                if not self._require_mesh_id(body.get("mesh_id")):
-                    return
                 # Receiving end of the heartbeat in _announce().
                 advertise = body.get("advertise")
+                theirs = self.headers.get(VERSION_HEADER)
+                if self._mesh_authorized(body.get("mesh_id")) and theirs != app_version:
+                    # The other side may be unable to answer us, so its calls
+                    # have to be enough to warn about it.
+                    _refuse_peer("version", advertise if _valid_advertise(advertise) else None, {
+                        "node_id": body.get("node_id"), "name": body.get("name"),
+                        "app_version": theirs, "schema_version": body.get("schema_version"),
+                    })
+                if not self._require_peer(body.get("mesh_id")):
+                    return
                 if advertise:
                     registry.add(advertise)
                 self._send_json({"ok": True})
@@ -1085,7 +1277,8 @@ def _decode_response(resp) -> bytes:
 
 def _get_json(peer: str, path: str, timeout: float = 5.0) -> dict:
     req = urllib.request.Request(
-        f"http://{peer}{path}", headers={"Accept-Encoding": "gzip"}, method="GET"
+        f"http://{peer}{path}", method="GET",
+        headers={"Accept-Encoding": "gzip", VERSION_HEADER: _current_app_version()},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(_decode_response(resp).decode("utf-8"))
@@ -1095,7 +1288,8 @@ def _post_json(peer: str, path: str, body: dict, timeout: float = 10.0) -> dict:
     data = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
         f"http://{peer}{path}", data=data,
-        headers={"Content-Type": "application/json", "Accept-Encoding": "gzip"}, method="POST",
+        headers={"Content-Type": "application/json", "Accept-Encoding": "gzip",
+                 VERSION_HEADER: _current_app_version()}, method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(_decode_response(resp).decode("utf-8"))
@@ -1113,47 +1307,28 @@ def _mesh_path(path: str, mesh_id: str, **params) -> str:
 
 
 def sync_with_peer(cfg: dict, peer: str) -> int:
-    """Pull every event this node is missing from one peer. Returns count applied."""
+    """Pull everything this node is missing from one peer.
+
+    Returns the number of events applied, 0 if the peer was refused. Raises the
+    last network error once all retries are used up.
+    """
     cfg = normalize_config(cfg) or {}
-    expected_schema = int(cfg.get("schema_version", SCHEMA_VERSION))
     attempts = int(cfg.get("max_retries", DEFAULT_MAX_RETRIES)) + 1
     backoff = float(cfg.get("retry_backoff_seconds", DEFAULT_RETRY_BACKOFF_SECONDS))
     started = time.monotonic()
     for attempt in range(1, attempts + 1):
         try:
             hello = _get_json(peer, _mesh_path("/mesh/hello", cfg["mesh_id"]))
-            if not hello.get("ok"):
-                log(
-                    "skip peer due to mesh id mismatch",
-                    level="warning",
-                    event="mesh_mismatch",
-                    peer=peer,
-                    local_mesh_id=cfg.get("mesh_id"),
-                )
-                return 0
-            remote_schema = int(hello.get("schema_version", 0))
-            if remote_schema != expected_schema:
-                log(
-                    "skip peer due to schema version mismatch",
-                    level="warning",
-                    event="schema_mismatch",
-                    peer=peer,
-                    remote_schema=remote_schema,
-                    local_schema=expected_schema,
-                    migration_note="upgrade both nodes to the same release and re-run 'python drachometer_mesh.py migrate'",
-                )
+            if not _handshake_ok(cfg, peer, hello):
                 return 0
 
             remote = _get_json(peer, _mesh_path("/mesh/digest", cfg["mesh_id"]))
             with _db() as conn:
                 local_fingerprints = origin_fingerprints(conn)
                 watermark = compaction_watermark(conn)
-            remote_fingerprints = remote.get("fingerprints") or {}
+            _store_machine_names(cfg, remote.get("machines"))
             applied = 0
-            for origin, remote_count in (remote.get("origins") or {}).items():
-                # Releases up to 0.0.5 send only counts; a changed count is
-                # then the best available sign that there is something new.
-                theirs = remote_fingerprints.get(origin) or f"count:{remote_count}"
+            for origin, theirs in (remote.get("fingerprints") or {}).items():
                 ours = local_fingerprints.get(origin)
                 settled_key = (str(DB_PATH), peer, origin)
                 if theirs == ours or _SETTLED.get(settled_key) == (theirs, ours):
@@ -1186,14 +1361,13 @@ def sync_with_peer(cfg: dict, peer: str) -> int:
                     )
                     with _APPLY_LOCK, connect() as conn:
                         for ev in events:
-                            if watermark and isinstance(ev, dict) \
-                                    and str(ev.get("created_at") or "") <= watermark:
-                                continue  # the peer predates `since`; stay purged
                             if apply_event(conn, ev):
                                 applied += 1
                         conn.commit()
                 if applied == applied_before:
                     _SETTLED[settled_key] = (theirs, ours)
+            # After the turns: a total only ever replaces detail that is missing.
+            _pull_totals(cfg, peer, remote.get("totals") or {})
             with _METRICS_LOCK:
                 _METRICS["last_sync_at"] = datetime.now(timezone.utc).isoformat()
                 _METRICS["last_sync_peer"] = peer
@@ -1219,7 +1393,7 @@ def sync_with_peer(cfg: dict, peer: str) -> int:
                     attempt=attempt,
                     error=str(exc),
                 )
-                return 0
+                raise
             log(
                 "sync retrying",
                 level="warning",
@@ -1317,6 +1491,8 @@ def _announce(cfg: dict, registry: _PeerRegistry) -> None:
         try:
             _post_json(peer, "/mesh/announce",
                        {"mesh_id": cfg["mesh_id"], "node_id": cfg["node_id"],
+                        "name": common.machine_identity().get("name"),
+                        "schema_version": SCHEMA_VERSION,
                         "advertise": advertise}, timeout=5.0)
         except Exception as exc:
             log(f"announce error {peer}: {exc}")
@@ -1335,8 +1511,15 @@ def start_mesh(app_version: str = "", db_path: Path | None = None, inherited_soc
 
     stop_mesh()  # tear down any prior in-process mesh before rebinding
 
+    app_version = app_version or common.APP_VERSION
     with _db(db_path) as conn:
+        machine_id = common.prepare_database(conn)["machine_id"]
+        if cfg["node_id"] != machine_id:
+            # ~/.claude was copied from another machine, which keeps the old id.
+            cfg["node_id"] = machine_id
+            save_config(cfg)
         ensure_schema(conn)
+        upgrade_oplog(conn, machine_id)
         seed_prop_ids = _existing_propagation_ids(conn, cfg["node_id"])
 
     registry = _PeerRegistry(cfg)
@@ -1357,6 +1540,7 @@ def start_mesh(app_version: str = "", db_path: Path | None = None, inherited_soc
         _RUNTIME["server"] = server
         _RUNTIME["stop_event"] = stop_event
         _RUNTIME["app_version"] = app_version
+        _RUNTIME["refused_peers"] = {}
         _RUNTIME["started_at"] = time.time()
         _RUNTIME["active_peers"] = {}
         _RUNTIME["prop_seconds"] = deque(maxlen=PROPAGATION_WINDOW)
@@ -1386,6 +1570,7 @@ def stop_mesh() -> bool:
         _RUNTIME["server"] = None
         _RUNTIME["stop_event"] = None
         _RUNTIME["started_at"] = None
+        _RUNTIME["refused_peers"] = {}
         _RUNTIME["syncing"] = False
         _RUNTIME["active_peers"] = {}
     if stop_event is not None:
@@ -1743,9 +1928,10 @@ def _update_liveness_and_propagation(cfg: dict, registry: _PeerRegistry) -> None
             hello = _get_json(peer, _mesh_path("/mesh/hello", mesh_id), timeout=2.0)
         except Exception:
             continue
-        if not hello.get("ok"):
+        if not hello.get("ok") or not _same_version(hello) or hello.get("node_id") == node_id:
             continue
-        active[peer] = {"last_seen": now, "node_id": hello.get("node_id")}
+        active[peer] = {"last_seen": now, "node_id": hello.get("node_id"),
+                        "name": hello.get("name")}
         try:
             ids = _get_json(
                 peer, _mesh_path("/mesh/event-ids", mesh_id, origin=node_id), timeout=3.0
@@ -1832,7 +2018,8 @@ def active_peers() -> list[dict]:
     out = []
     for advertise, info in peers.items():
         if now - info.get("last_seen", 0) <= PEER_ACTIVE_TTL:
-            out.append({"advertise": advertise, "node_id": info.get("node_id")})
+            out.append({"advertise": advertise, "node_id": info.get("node_id"),
+                        "name": info.get("name")})
     out.sort(key=lambda p: p["advertise"] or "")
     return out
 
@@ -1865,6 +2052,8 @@ def runtime_status() -> dict:
         "running": running,
         "mesh_id": cfg.get("mesh_id") if enabled else None,
         "node_id": cfg.get("node_id") if enabled else None,
+        "app_version": _current_app_version(),
+        "version_warning": version_warning() if enabled else None,
         "mesh_name": (cfg.get("mesh_id") or "").rpartition("-")[0] if enabled else None,
         "connected": enabled and len(peers) >= 1,
         "peer_count": len(peers),
@@ -2001,11 +2190,6 @@ def leave_mesh() -> dict:
     return {"left": left}
 
 
-def _current_app_version() -> str:
-    with _RUNTIME_LOCK:
-        return _RUNTIME.get("app_version") or ""
-
-
 def create_mesh_runtime(name: str | None = None, port: int = DEFAULT_PORT,
                         advertise: str | None = None,
                         peers: list[str] | None = None, restart: bool = True) -> dict:
@@ -2037,7 +2221,7 @@ def _new_node_config(mesh_id: str, port: int, advertise: str | None,
                      peers: list[str], existing: dict | None) -> dict:
     cfg = dict(existing or {})
     cfg["enabled"] = True
-    cfg["node_id"] = cfg.get("node_id") or uuid.uuid4().hex   # stable across re-runs
+    cfg["node_id"] = common.machine_identity()["machine_id"]  # stable across re-runs
     cfg["mesh_id"] = mesh_id
     cfg["schema_version"] = SCHEMA_VERSION
     cfg.setdefault("listen_host", "0.0.0.0")
@@ -2139,15 +2323,11 @@ def compact_oplog(cfg: dict | None = None, db_path: Path | None = None, dry_run:
 
 def migrate_mesh_schema(cfg: dict | None = None, db_path: Path | None = None) -> dict:
     cfg = normalize_config(cfg or load_config() or {}) or {}
-    cfg["schema_version"] = SCHEMA_VERSION
     save_config(cfg)
     with _db(db_path) as conn:
+        machine_id = common.prepare_database(conn)["machine_id"]
         ensure_schema(conn)
-        conn.execute(
-            "INSERT OR REPLACE INTO mesh_meta(key, value) VALUES ('schema_version', ?)",
-            (str(SCHEMA_VERSION),),
-        )
-        conn.commit()
+        upgrade_oplog(conn, machine_id)
     return {"schema_version": SCHEMA_VERSION, "migrated": True}
 
 
@@ -2193,7 +2373,7 @@ def cmd_status(args) -> int:
     print(f"node id:   {cfg.get('node_id')}")
     print(f"listen:    {cfg.get('listen_host')}:{cfg.get('listen_port')}")
     print(f"advertise: {cfg.get('advertise_host')}:{cfg.get('advertise_port')}")
-    print(f"schema:    {cfg.get('schema_version', SCHEMA_VERSION)}")
+    print(f"version:   {_current_app_version()} (protocol {SCHEMA_VERSION})")
     try:
         with _db() as conn:
             ensure_schema(conn)
@@ -2209,8 +2389,13 @@ def cmd_status(args) -> int:
     for peer in peers:
         try:
             hello = _get_json(peer, _mesh_path("/mesh/hello", str(cfg.get("mesh_id") or "")), timeout=3.0)
-            ok = "reachable" if hello.get("ok") else "MESH MISMATCH"
-            print(f"             {peer}: {ok}")
+            if not hello.get("ok") and hello.get("mesh_id") != cfg.get("mesh_id"):
+                state = "MESH MISMATCH"
+            elif _same_version(hello):
+                state = "reachable"
+            else:
+                state = f"NOT SYNCING: runs version {hello.get('app_version') or 'unknown'}"
+            print(f"             {peer}: {state}")
         except Exception as exc:
             print(f"             {peer}: unreachable ({exc})")
     metrics = collect_health_metrics(cfg)
@@ -2242,6 +2427,14 @@ def cmd_migrate(args) -> int:
         return 0
     result = migrate_mesh_schema(cfg)
     print(f"Mesh schema metadata synchronized to version {result['schema_version']}.")
+    return 0
+
+
+def cmd_new_machine_id(args) -> int:
+    identity = common.new_machine_identity()
+    common.write_json_atomic(common.MACHINE_PATH, identity)
+    print(f"This machine is now {identity['name']} ({identity['machine_id']}).")
+    print("Usage recorded so far stays with the old id. Restart the dashboard server to apply.")
     return 0
 
 
@@ -2310,13 +2503,16 @@ def run_self_test() -> dict:
       2. the handshake proves node identity; every data endpoint rejects a
          wrong mesh id (403); announce registers the peer (heartbeat)
       3. initial pull-based sync converges both oplogs in both directions
-      4. replicated turns project faithfully (tokens + model resolution)
-      5. new records emitted mid-test propagate, with tool_calls linked
+      4. replicated turns project faithfully (tokens + model + machine)
+      5. new records emitted mid-test propagate with per-tool counts, while
+         the tool inputs stay behind
       6. last-writer-wins: a newer update replaces, a stale one is suppressed
       7. re-syncing applies nothing (content-addressed idempotency)
       8. synthetic ``__dunder__`` session ids never materialize
       9. every stored event's id equals its content hash
      10. an event whose id does not match its payload is refused end-to-end
+     11. purged turns live on in the hourly totals, which also replicate
+     12. nodes on different versions refuse each other and say who is outdated
 
     Returns ``{"ok", "passed", "total", "duration_seconds", "checks"}`` where
     each check is ``{"name", "ok", "detail"}``.
@@ -2350,6 +2546,8 @@ def run_self_test() -> dict:
 
     global DB_PATH, LOG_PATH
     old_db_path, old_log_path = DB_PATH, LOG_PATH
+    old_machine_path, old_config_path = common.MACHINE_PATH, common.MESH_CONFIG_PATH
+    old_runtime = {k: _RUNTIME[k] for k in ("app_version", "refused_peers")}
     tmp = tempfile.TemporaryDirectory(prefix="drach-mesh-selftest-")
     servers: list[_ThreadingHTTPServer] = []
     try:
@@ -2358,11 +2556,14 @@ def run_self_test() -> dict:
         # sandbox, never at the real database or log.
         DB_PATH = tmp_path / "unused.db"
         LOG_PATH = tmp_path / "selftest.log"
+        common.MACHINE_PATH = tmp_path / "machine.json"
+        common.MESH_CONFIG_PATH = tmp_path / "mesh.json"
+        _RUNTIME.update(app_version="1.0.0", refused_peers={})
         reset_metrics()
 
         mesh_id = f"selftest-{uuid.uuid4().hex[:8]}"
 
-        def make_node(node_id: str, compress_payloads: bool) -> dict:
+        def make_node(node_id: str, compress_payloads: bool, version: str = "1.0.0") -> dict:
             db_path = tmp_path / f"{node_id}.db"
             with _db(db_path) as conn:
                 common.ensure_base_schema(conn, backfill_model_ids=False)
@@ -2379,7 +2580,7 @@ def run_self_test() -> dict:
                 "log_level": "info",
             })
             registry = _PeerRegistry(cfg)
-            handler = _make_mesh_handler(cfg, registry, "selftest", db_path=db_path)
+            handler = _make_mesh_handler(cfg, registry, version, db_path=db_path)
             server = _ThreadingHTTPServer(("127.0.0.1", 0), handler)
             servers.append(server)
             threading.Thread(
@@ -2536,8 +2737,8 @@ def run_self_test() -> dict:
         ids_b = oplog_ids(node_b["db"])
         check(
             "initial_sync_converges",
-            applied_a == 2 and applied_b == 2
-            and ids_a == ids_b and len(ids_a) == 4,
+            applied_a == 1 and applied_b == 1
+            and sorted(ids_a) == sorted(ids_b) and len(ids_a) == 2,
             f"A applied {applied_a}, B applied {applied_b}; "
             f"oplogs hold {len(ids_a)} vs {len(ids_b)} event(s)",
         )
@@ -2550,12 +2751,15 @@ def run_self_test() -> dict:
 
         # -- 4. projection fidelity --------------------------------------------
         row = turn_row(node_b["db"], session_a)
+        with _db(node_b["db"]) as conn:
+            machine = conn.execute(
+                "SELECT machine_id FROM turns WHERE session_id = ?", (session_a,)).fetchone()
         check(
             "replicated_turn_matches_source",
             bool(row) and tuple(row[:4]) == (100, 50, 400, 2000)
-            and row[5] == SELFTEST_MODEL_KEY,
+            and row[5] == SELFTEST_MODEL_KEY and machine == (node_a["node_id"],),
             f"B's replica of A's turn: tokens={tuple(row[:4]) if row else None}, "
-            f"model_key={row[5]!r}",
+            f"model_key={row[5] if row else None!r}, machine={machine}",
         )
 
         # -- 5. new records propagate mid-flight --------------------------------
@@ -2563,18 +2767,22 @@ def run_self_test() -> dict:
                                recorded_at="2026-09-29T10:01:00+00:00"))
         applied = pull(node_b, node_a)
         with _db(node_b["db"]) as conn:
-            linked = conn.execute(
-                """SELECT t.id IS NOT NULL FROM tool_calls tc
-                   LEFT JOIN turns t ON t.id = tc.turn_pk
-                   WHERE tc.session_id = ? AND tc.turn_id = 'turn-2'""",
+            counts = conn.execute(
+                "SELECT tool_counts FROM turns WHERE session_id = ? AND turn_id = 'turn-2'",
                 (session_a,),
             ).fetchone()
+            leaked = conn.execute(
+                "SELECT COUNT(*) FROM tool_calls WHERE session_id = ?", (session_a,)
+            ).fetchone()[0]
         check(
             "new_records_propagate",
-            applied >= 2 and turn_row(node_b["db"], session_a, "turn-2") is not None
-            and bool(linked) and linked[0] == 1,
-            f"B applied {applied} new event(s); replicated tool_call's "
-            f"turn_pk resolved: {bool(linked) and linked[0] == 1}",
+            applied == 1 and counts == ('{"Bash":1}',),
+            f"B applied {applied} new event(s); tool counts on B: {counts}",
+        )
+        check(
+            "tool_inputs_stay_on_their_machine",
+            leaked == 0,
+            f"B holds {leaked} of A's tool call(s)",
         )
 
         # -- 6. last-writer-wins -------------------------------------------------
@@ -2592,8 +2800,8 @@ def run_self_test() -> dict:
             "B's turn shows the newer output_tokens (99)",
         )
 
-        stale = dict(turn_a1, output_tokens=11,
-                     recorded_at="2026-09-29T09:00:00+00:00")
+        stale = turn_payload(dict(turn_a1, output_tokens=11, machine_id=node_a["node_id"],
+                                  recorded_at="2026-09-29T09:00:00+00:00"))
         stale_canonical = _canonical(stale)
         stale_id = event_id_for("turn", stale_canonical)
         with _db(node_a["db"]) as conn:
@@ -2618,13 +2826,14 @@ def run_self_test() -> dict:
         check(
             "re_sync_is_idempotent",
             applied_a == 0 and applied_b == 0
-            and oplog_ids(node_a["db"]) == oplog_ids(node_b["db"]),
+            and sorted(oplog_ids(node_a["db"])) == sorted(oplog_ids(node_b["db"])),
             f"second round applied {applied_a}/{applied_b} event(s); "
             "oplogs remain identical",
         )
 
         # -- 8. synthetic session ids never materialize ---------------------------
-        synthetic = dict(turn_a1, session_id="__selftest_synthetic__")
+        synthetic = turn_payload(dict(turn_a1, session_id="__selftest_synthetic__",
+                                      machine_id=node_a["node_id"]))
         with _db(node_a["db"]) as conn:
             emit_event(conn, node_a["node_id"], "turn", synthetic)
         pull(node_b, node_a)
@@ -2657,7 +2866,8 @@ def run_self_test() -> dict:
         )
 
         # -- 10. a forged event_id is refused end-to-end ---------------------------
-        forged_canonical = _canonical(dict(turn_a1, session_id=session_c))
+        forged_canonical = _canonical(turn_payload(
+            dict(turn_a1, session_id=session_c, machine_id=node_a["node_id"])))
         with _db(node_a["db"]) as conn:
             conn.execute(
                 """INSERT INTO oplog
@@ -2679,6 +2889,41 @@ def run_self_test() -> dict:
             f"B refused the forged event (applied {applied}, "
             f"{_METRICS.get('rejected')} lifetime rejection(s))",
         )
+
+        # -- 11. hourly totals outlive the turns they were computed from -----------
+        with _db(node_a["db"]) as conn:
+            common.refresh_hourly_totals(conn, node_a["node_id"])
+            conn.execute("DELETE FROM turns")
+            conn.execute("DELETE FROM oplog")
+        node_d = make_node("selftest-node-d", compress_payloads=False)
+        pull(node_d, node_a)
+        with _db(node_d["db"]) as conn:
+            totals = conn.execute(
+                "SELECT SUM(turns), SUM(output_tokens) FROM usage_hourly WHERE machine_id = ?",
+                (node_a["node_id"],)).fetchone()
+        check(
+            "totals_survive_purge",
+            totals == (2, 149) and turn_row(node_d["db"], session_a) is None,
+            f"a node that joined after the purge sees (turns, output tokens) {totals}",
+        )
+
+        # -- 12. a node on another version is refused, and named -------------------
+        node_c = make_node("selftest-node-c", compress_payloads=False, version="0.9.0")
+        applied = pull(node_b, node_c)
+        warning = version_warning() or {"this_machine": {}, "peers": []}
+        try:
+            _get_json(node_c["peer"], _mesh_path("/mesh/digest", mesh_id))
+            status = 200
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+        check(
+            "other_versions_are_refused",
+            applied == 0 and status == 426
+            and [(p["node_id"], p["version"], p["needs_update"]) for p in warning["peers"]]
+            == [(node_c["node_id"], "0.9.0", True)]
+            and warning["this_machine"].get("needs_update") is False,
+            f"digest answered {status}; warning: {warning}",
+        )
     except Exception as exc:  # unexpected failure -> report, don't raise
         check("self_test_completed", False, f"unexpected error: {exc!r}")
     finally:
@@ -2686,6 +2931,8 @@ def run_self_test() -> dict:
             server.shutdown()
             server.server_close()
         DB_PATH, LOG_PATH = old_db_path, old_log_path
+        common.MACHINE_PATH, common.MESH_CONFIG_PATH = old_machine_path, old_config_path
+        _RUNTIME.update(old_runtime)
         try:
             tmp.cleanup()
         except OSError:
@@ -2750,6 +2997,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_migrate = sub.add_parser("migrate", help="Refresh mesh schema metadata and rejoin healthy state.")
     p_migrate.set_defaults(func=cmd_migrate)
+
+    sub.add_parser(
+        "new-machine-id",
+        help="Give this machine its own id, if it is a clone of another mesh member.",
+    ).set_defaults(func=cmd_new_machine_id)
 
     sub.add_parser("disable", help="Disable mesh replication (history preserved)." ).set_defaults(func=cmd_disable)
 

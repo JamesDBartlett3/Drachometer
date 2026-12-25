@@ -551,6 +551,9 @@ def init_database() -> None:
             for sql_file in sorted(migrations_dir.glob("*.sql")):
                 conn.execute("INSERT OR IGNORE INTO schema_migrations (version) VALUES (?)", (sql_file.name,))
 
+        # Gives existing rows an owner and fills in the hourly totals now
+        # rather than during the first hook run.
+        common.register_local_machine(conn, common.machine_identity())
         conn.commit()
     print(f"  Database ready at {DB_PATH}")
 

@@ -8,6 +8,7 @@ join, leave, live status) and let the installer detect and gracefully stop a
 prior running instance before it overwrites files.
 """
 
+import contextlib
 import ipaddress
 import json
 import os
@@ -573,6 +574,15 @@ def _remove_pid_file():
 def main():
     watcher = threading.Thread(target=_watch_db, daemon=True)
     watcher.start()
+
+    # Bring the database up to date before serving it: after an upgrade this
+    # process can start before the hook has run.
+    if DB_PATH.exists():
+        try:
+            with contextlib.closing(sqlite3.connect(DB_PATH, timeout=5.0)) as conn:
+                common.prepare_database(conn)
+        except (sqlite3.Error, OSError) as exc:
+            print(f"Could not prepare the database: {exc}", file=sys.stderr)
 
     # Start mesh replication if the user has enabled it. The mesh listener binds
     # its own LAN-facing port; this dashboard server stays loopback-only.

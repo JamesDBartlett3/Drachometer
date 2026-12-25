@@ -113,7 +113,12 @@ def purge_old_records(conn: sqlite3.Connection, retention_days: int) -> None:
         # Guard, not just parse: a 0-day cutoff is "everything recorded
         # before now", i.e. delete all records. 0 means keep everything.
         return
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat()
+    # Whole UTC hours only, so an hour's detail is either complete or replaced
+    # by its total. "2026-12-24T21:" sorts just before every timestamp in 21:xx.
+    oldest = datetime.now(timezone.utc) - timedelta(days=retention_days)
+    cutoff = common.hour_of(oldest.isoformat()) + ":"
+    if conn.execute("SELECT 1 FROM turns WHERE recorded_at < ? LIMIT 1", (cutoff,)).fetchone():
+        common.save_totals_before_purge(conn, cutoff)
     conn.execute("DELETE FROM tool_calls WHERE recorded_at < ?", (cutoff,))
     conn.execute("DELETE FROM turns WHERE recorded_at < ?", (cutoff,))
     # The oplog must age out on the same window: it re-projects deleted
@@ -125,10 +130,10 @@ def purge_old_records(conn: sqlite3.Connection, retention_days: int) -> None:
         # Advance-only watermark (never moves back if retention is loosened
         # later); same key/upsert as drachometer_mesh.record_compaction_watermark.
         conn.execute(
-            """INSERT INTO mesh_meta(key, value) VALUES ('compaction_watermark', ?)
+            """INSERT INTO mesh_meta(key, value) VALUES (?, ?)
                ON CONFLICT(key) DO UPDATE SET value = excluded.value
                WHERE excluded.value > mesh_meta.value""",
-            (cutoff,),
+            (common.PURGED_BEFORE_KEY, cutoff),
         )
     except sqlite3.OperationalError:
         pass  # pre-mesh database without oplog/mesh_meta; nothing to age out
@@ -340,19 +345,15 @@ def derive_turn_id(payload: dict, turn_count: int | None = None) -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
 
 
-def mesh_node_id() -> str | None:
-    """Return this node's mesh id when replication is enabled, else None."""
-    if mesh is None:
-        return None
+def mesh_is_enabled() -> bool:
     try:
-        if mesh.is_enabled():
-            return (mesh.load_config() or {}).get("node_id")
+        return mesh is not None and mesh.is_enabled()
     except Exception:
-        pass
-    return None
+        return False
 
 
-def handle_stop(conn: sqlite3.Connection, payload: dict, mesh_node: str | None = None) -> None:
+def handle_stop(conn: sqlite3.Connection, payload: dict, machine_id: str,
+                replicate: bool = False) -> None:
     session_id = payload.get("session_id", "unknown")
     now = datetime.now(timezone.utc).isoformat()
     cwd = payload.get("cwd")
@@ -368,29 +369,12 @@ def handle_stop(conn: sqlite3.Connection, payload: dict, mesh_node: str | None =
     usage = t_info["usage"] if transcript else (payload.get("usage") or message.get("usage") or {})
     stop_reason = t_info["stop_reason"] or payload.get("stop_reason") or message.get("stop_reason")
 
-    conn.execute("""
-        INSERT INTO turns (
-            session_id, turn_id, recorded_at, stop_reason,
-            input_tokens, output_tokens,
-            cache_read_tokens, cache_creation_tokens,
-            cwd, git_branch, model_id
-        ) VALUES (
-            :session_id, :turn_id, :recorded_at, :stop_reason,
-            :input_tokens, :output_tokens,
-            :cache_read_tokens, :cache_creation_tokens,
-            :cwd, :git_branch, :model_id
-        )
-        ON CONFLICT(session_id, turn_id) DO UPDATE SET
-            stop_reason           = excluded.stop_reason,
-            recorded_at           = excluded.recorded_at,
-            input_tokens          = excluded.input_tokens,
-            output_tokens         = excluded.output_tokens,
-            cache_read_tokens     = excluded.cache_read_tokens,
-            cache_creation_tokens = excluded.cache_creation_tokens,
-            cwd                   = excluded.cwd,
-            git_branch            = excluded.git_branch,
-            model_id              = excluded.model_id
-    """, {
+    # Stop can fire again for the same turn, which moves it to a later hour.
+    previous = conn.execute(
+        "SELECT recorded_at FROM turns WHERE session_id = ? AND turn_id = ?",
+        (session_id, turn_id),
+    ).fetchone()
+    turn = {
         "session_id":            session_id,
         "turn_id":               turn_id,
         "recorded_at":           now,
@@ -401,68 +385,62 @@ def handle_stop(conn: sqlite3.Connection, payload: dict, mesh_node: str | None =
         "cache_creation_tokens": usage.get("cache_creation_input_tokens", 0),
         "cwd":                   cwd,
         "git_branch":            git_branch,
-        "model_id":              model_id,
-    })
+        "machine_id":            machine_id,
+    }
+    conn.execute("""
+        INSERT INTO turns (
+            session_id, turn_id, recorded_at, stop_reason,
+            input_tokens, output_tokens,
+            cache_read_tokens, cache_creation_tokens,
+            cwd, git_branch, model_id, machine_id, session_start
+        ) VALUES (
+            :session_id, :turn_id, :recorded_at, :stop_reason,
+            :input_tokens, :output_tokens,
+            :cache_read_tokens, :cache_creation_tokens,
+            :cwd, :git_branch, :model_id, :machine_id,
+            NOT EXISTS (SELECT 1 FROM turns WHERE session_id = :session_id)
+        )
+        ON CONFLICT(session_id, turn_id) DO UPDATE SET
+            stop_reason           = excluded.stop_reason,
+            recorded_at           = excluded.recorded_at,
+            input_tokens          = excluded.input_tokens,
+            output_tokens         = excluded.output_tokens,
+            cache_read_tokens     = excluded.cache_read_tokens,
+            cache_creation_tokens = excluded.cache_creation_tokens,
+            cwd                   = excluded.cwd,
+            git_branch            = excluded.git_branch,
+            model_id              = excluded.model_id,
+            machine_id            = excluded.machine_id
+    """, {**turn, "model_id": model_id})
 
-    # Back-fill turn_pk on any tool_calls that arrived before Stop fired.
-    # Tool_calls may have slightly higher turn numbers than the actual turn
-    # (due to transcript growth between PostToolUse and Stop), so match any
-    # tool_calls in this session whose turn number is >= this turn's number
-    # and < the next turn's number (or unbounded if this is the latest turn).
-    turn_num = int(turn_id.replace("turn-", "")) if turn_id.startswith("turn-") else None
-    turn_pk = conn.execute(
-        "SELECT id FROM turns WHERE session_id = ? AND turn_id = ?",
+    # Every call in this session that has no turn yet ran since the previous
+    # Stop, so it belongs to this turn. That includes calls from an interrupted
+    # turn, which never gets a Stop of its own. Turn numbers can't be used: they
+    # grow with every tool result, so a call's number differs from its turn's.
+    turn_pk, turn["session_start"] = conn.execute(
+        "SELECT id, session_start FROM turns WHERE session_id = ? AND turn_id = ?",
         (session_id, turn_id),
     ).fetchone()
-    if turn_pk and turn_num is not None:
-        turn_pk = turn_pk[0]
-        # Find the next turn's number in this session (if any)
-        next_row = conn.execute(
-            """SELECT CAST(REPLACE(turn_id, 'turn-', '') AS INTEGER) as n
-               FROM turns WHERE session_id = ? AND CAST(REPLACE(turn_id, 'turn-', '') AS INTEGER) > ?
-               ORDER BY n ASC LIMIT 1""",
-            (session_id, turn_num),
-        ).fetchone()
-        if next_row:
-            conn.execute(
-                """UPDATE tool_calls SET turn_pk = ?
-                   WHERE session_id = ? AND turn_pk IS NULL
-                   AND turn_id LIKE 'turn-%'
-                   AND CAST(REPLACE(turn_id, 'turn-', '') AS INTEGER) >= ?
-                   AND CAST(REPLACE(turn_id, 'turn-', '') AS INTEGER) < ?""",
-                (turn_pk, session_id, turn_num, next_row[0]),
-            )
-        else:
-            conn.execute(
-                """UPDATE tool_calls SET turn_pk = ?
-                   WHERE session_id = ? AND turn_pk IS NULL
-                   AND turn_id LIKE 'turn-%'
-                   AND CAST(REPLACE(turn_id, 'turn-', '') AS INTEGER) >= ?""",
-                (turn_pk, session_id, turn_num),
-            )
+    conn.execute("UPDATE tool_calls SET turn_pk = ? WHERE session_id = ? AND turn_pk IS NULL",
+                 (turn_pk, session_id))
+    turn["tool_counts"] = common.update_tool_counts(conn, turn_pk)
 
-    if mesh_node and mesh is not None and not mesh.is_synthetic_session(session_id):
+    hour = common.hour_of(now)
+    common.refresh_hourly_totals(conn, machine_id, {hour})
+    if previous and common.hour_of(previous[0]) != hour:
+        common.refresh_hourly_totals(conn, machine_id, {common.hour_of(previous[0])}, force=True)
+
+    if replicate and not common.is_synthetic_session(session_id):
         try:
-            mesh.emit_event(conn, mesh_node, "turn", mesh.turn_payload({
-                "session_id": session_id,
-                "turn_id": turn_id,
-                "recorded_at": now,
-                "stop_reason": stop_reason,
-                "input_tokens": usage.get("input_tokens", 0),
-                "output_tokens": usage.get("output_tokens", 0),
-                "cache_read_tokens": usage.get("cache_read_input_tokens", 0),
-                "cache_creation_tokens": usage.get("cache_creation_input_tokens", 0),
-                "cwd": cwd,
-                "git_branch": git_branch,
-                "model_key": model,
-            }))
+            mesh.emit_event(conn, machine_id, "turn",
+                            mesh.turn_payload({**turn, "model_key": model}))
         except Exception as exc:
             hook_log("mesh emit failed (turn)", error=str(exc), session_id=session_id)
 
     conn.commit()
 
 
-def handle_post_tool_use(conn: sqlite3.Connection, payload: dict, mesh_node: str | None = None) -> None:
+def handle_post_tool_use(conn: sqlite3.Connection, payload: dict) -> None:
     session_id = payload.get("session_id", "unknown")
     turn_id = derive_turn_id(payload)
     now = datetime.now(timezone.utc).isoformat()
@@ -479,49 +457,23 @@ def handle_post_tool_use(conn: sqlite3.Connection, payload: dict, mesh_node: str
         exit_code = payload.get("exit_code")
     error     = result.get("stderr")       or payload.get("error")
 
-    # Resolve turn_pk if the turns row already exists (it usually won't yet)
-    cur = conn.execute(
-        "SELECT id FROM turns WHERE session_id = ? AND turn_id = ?",
-        (session_id, turn_id)
-    )
-    row = cur.fetchone()
-    turn_pk = row[0] if row else None
-
-    uid = uuid.uuid4().hex
-    tool_input_json = json.dumps(tool_input) if tool_input is not None else None
-    error_text = str(error) if error else None
+    # handle_stop attaches the call to its turn. The call itself, input
+    # included, stays on this machine; others only receive per-turn counts.
     conn.execute("""
         INSERT INTO tool_calls (
-            uid, turn_pk, session_id, turn_id, recorded_at,
+            uid, session_id, turn_id, recorded_at,
             tool_name, tool_input, exit_code, error
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     """, (
-        uid,
-        turn_pk,
+        uuid.uuid4().hex,
         session_id,
         turn_id,
         now,
         tool_name,
-        tool_input_json,
+        json.dumps(tool_input) if tool_input is not None else None,
         exit_code,
-        error_text,
+        str(error) if error else None,
     ))
-
-    if mesh_node and mesh is not None and not mesh.is_synthetic_session(session_id):
-        try:
-            mesh.emit_event(conn, mesh_node, "tool_call", mesh.tool_call_payload({
-                "uid": uid,
-                "session_id": session_id,
-                "turn_id": turn_id,
-                "recorded_at": now,
-                "tool_name": tool_name,
-                "tool_input": tool_input_json,
-                "exit_code": exit_code,
-                "error": error_text,
-            }))
-        except Exception as exc:
-            hook_log("mesh emit failed (tool_call)", error=str(exc), session_id=session_id)
-
     conn.commit()
 
 
@@ -546,16 +498,18 @@ def main() -> None:
         # gossip daemon (a separate process) reads/applies concurrently.
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=5000")
-        if conn.execute("PRAGMA user_version").fetchone()[0] < common.SCHEMA_USER_VERSION:
-            common.ensure_base_schema(conn)
-        mesh_node = mesh_node_id()
+        identity = common.prepare_database(conn)
         retention_days = get_retention_days()
         if retention_days is not None:
-            purge_old_records(conn, retention_days)
+            try:
+                purge_old_records(conn, retention_days)
+            except Exception as exc:  # keep the old records and log this turn
+                conn.rollback()
+                hook_log("purge failed", error=repr(exc))
         if event == "stop":
-            handle_stop(conn, payload, mesh_node)
+            handle_stop(conn, payload, identity["machine_id"], replicate=mesh_is_enabled())
         elif event == "post-tool-use":
-            handle_post_tool_use(conn, payload, mesh_node)
+            handle_post_tool_use(conn, payload)
         conn.commit()
     except Exception as exc:
         hook_log("hook failed", error=repr(exc), event=event)

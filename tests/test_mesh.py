@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import drachometer_common as common  # noqa: E402
 import drachometer_mesh as mesh  # noqa: E402
 
 # The hook file uses dashes in its name, so it cannot be imported normally.
@@ -60,9 +61,20 @@ CREATE TABLE tool_calls (
 """
 
 
+_real_connect = mesh.connect
+
+
+def connect_without_fsync(db_path=None):
+    """Surviving a power cut is not under test, and waiting for the disk is
+    most of what these tests would otherwise do."""
+    conn = _real_connect(db_path)
+    conn.execute("PRAGMA synchronous=OFF")
+    return conn
+
+
 def seed_db(path: Path, node_id: str, sessions, model_key="claude-opus-4-8"):
     """Create a schema-complete DB, insert one turn per session, emit events."""
-    conn = sqlite3.connect(path)
+    conn = connect_without_fsync(path)
     conn.executescript(BASE_SCHEMA)
     mesh.ensure_schema(conn)
     mid = mesh.ensure_model_row(conn, model_key)
@@ -112,11 +124,20 @@ class MeshTestBase(unittest.TestCase):
         # adds, so the DB files are unlocked before the temp dir is removed.
         self.addCleanup(self._tmp.cleanup)
         # Redirect module globals so nothing touches the real ~/.claude.
+        self.addCleanup(setattr, mesh, "connect", mesh.connect)
+        mesh.connect = connect_without_fsync
         self._orig = (mesh.DB_PATH, mesh.CONFIG_PATH, mesh.LOG_PATH)
         self.addCleanup(self._restore_globals)
         mesh.DB_PATH = self.tmp / "drachometer.db"
         mesh.CONFIG_PATH = self.tmp / "mesh.json"
         mesh.LOG_PATH = self.tmp / "mesh.log"
+        for name, value in (("MACHINE_PATH", self.tmp / "machine.json"),
+                            ("MESH_CONFIG_PATH", self.tmp / "mesh.json")):
+            self.addCleanup(setattr, common, name, getattr(common, name))
+            setattr(common, name, value)
+        self.addCleanup(mesh._RUNTIME.update, app_version=mesh._RUNTIME["app_version"],
+                        refused_peers={})
+        mesh._RUNTIME.update(app_version="test", refused_peers={})
 
     def _restore_globals(self):
         mesh.DB_PATH, mesh.CONFIG_PATH, mesh.LOG_PATH = self._orig
@@ -137,6 +158,8 @@ class MeshTestBase(unittest.TestCase):
             "from pathlib import Path\n"
             f"sys.path.insert(0, {str(repo_root)!r})\n"
             "import drachometer_mesh as mesh\n"
+            f"mesh.common.MACHINE_PATH = Path({str(config_path) + '.machine'!r})\n"
+            f"mesh.common.MESH_CONFIG_PATH = Path({str(config_path)!r})\n"
             f"mesh.DB_PATH = Path({str(db_path)!r})\n"
             f"mesh.CONFIG_PATH = Path({str(config_path)!r})\n"
             f"mesh.LOG_PATH = Path({str(log_path)!r})\n"
@@ -235,7 +258,8 @@ class TestEventIdentity(MeshTestBase):
             "recorded_at": "2026-06-26T10:00:00+00:00", "stop_reason": "end_turn",
             "input_tokens": 100, "output_tokens": 50, "cache_read_tokens": 0,
             "cache_creation_tokens": 0, "cwd": "/tmp", "git_branch": "main",
-            "model_key": "claude-opus-4-8",
+            "model_key": "claude-opus-4-8", "machine_id": "nodeA",
+            "tool_counts": '{"Bash":1}', "session_start": 1,
         }))
         conn.commit()
         after = conn.execute("SELECT COUNT(*) FROM oplog").fetchone()[0]
@@ -271,7 +295,7 @@ class TestEventIdentity(MeshTestBase):
                  "recorded_at": "2026-06-26T12:00:00+00:00", "stop_reason": "end_turn",
                  "input_tokens": 999, "output_tokens": 0, "cache_read_tokens": 0,
                  "cache_creation_tokens": 0, "cwd": None, "git_branch": None,
-                 "model_key": "claude-opus-4-8"}
+                 "model_key": "claude-opus-4-8", "machine_id": "n", "tool_counts": "{}"}
         older = dict(newer, recorded_at="2026-06-26T08:00:00+00:00", input_tokens=1)
         mesh.apply_event(conn, {"event_id": mesh.event_id_for("turn", mesh._canonical(newer)),
                                 "origin_node": "n", "lamport": 2,
@@ -298,7 +322,7 @@ class TestEventIdentity(MeshTestBase):
                    "recorded_at": "2026-06-26T12:00:00+00:00", "stop_reason": "end_turn",
                    "input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0,
                    "cache_creation_tokens": 0, "cwd": None, "git_branch": None,
-                   "model_key": "claude-opus-4-8"}
+                   "model_key": "claude-opus-4-8", "machine_id": "n", "tool_counts": "{}"}
         rejected = mesh.apply_event(conn, {"event_id": "0" * 40, "origin_node": "n",
                                            "lamport": 1, "created_at": payload["recorded_at"],
                                            "entity": "turn", "op": "upsert", "payload": payload})
@@ -334,7 +358,7 @@ class TestEventIdentity(MeshTestBase):
                    "recorded_at": "2026-06-26T12:00:00+00:00", "stop_reason": "end_turn",
                    "input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0,
                    "cache_creation_tokens": 0, "cwd": None, "git_branch": None,
-                   "model_key": "claude-opus-4-8"}
+                   "model_key": "claude-opus-4-8", "machine_id": "n", "tool_counts": "{}"}
         payload.update(overrides)
         return {"event_id": mesh.event_id_for("turn", mesh._canonical(payload)),
                 "origin_node": "n", "lamport": 1, "created_at": payload["recorded_at"],
@@ -400,7 +424,7 @@ class TestEventIdentity(MeshTestBase):
         conn.commit()
         self.assertFalse(applied)
         # The event stays in the oplog (never re-fetched); only the
-        # turns/tool_calls projection was skipped.
+        # turns projection was skipped.
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM oplog").fetchone()[0], 1)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
         conn.close()
@@ -545,7 +569,7 @@ class TestCompactionWatermark(MeshTestBase):
         handler.path = query
         sent = {}
         handler._send_json = lambda obj, status=200, compress=None: sent.update(obj=obj, status=status)
-        handler._require_mesh_id = lambda presented: True
+        handler._require_peer = lambda presented: True
         handler.do_GET()
         return sent["obj"]
 
@@ -557,7 +581,7 @@ class TestCompactionWatermark(MeshTestBase):
         ])
         conn.close()
         without = self._event_ids_response(db, "/mesh/event-ids?mesh_id=m&origin=nodeX")
-        self.assertEqual(sorted(without["ids"]), ["kept-1", "purged-1"])  # old peers unaffected
+        self.assertEqual(sorted(without["ids"]), ["kept-1", "purged-1"])
         with_since = self._event_ids_response(
             db, "/mesh/event-ids?mesh_id=m&origin=nodeX&since=2026-06-15T00:00:00%2B00:00")
         self.assertEqual(with_since["ids"], ["kept-1"])  # purged events are never re-offered
@@ -577,9 +601,9 @@ class TestCompactionWatermark(MeshTestBase):
         def fake_get_json(peer, path, timeout=5.0):
             requested.append(path)
             if "/mesh/hello" in path:
-                return {"ok": True, "schema_version": mesh.SCHEMA_VERSION}
+                return {"ok": True, "schema_version": mesh.SCHEMA_VERSION, "app_version": "test"}
             if "/mesh/digest" in path:
-                return {"origins": {"nodeX": 2}}
+                return {"fingerprints": {"nodeX": "f" * 64}}
             return {"ids": []}
 
         orig_db = mesh.DB_PATH
@@ -609,7 +633,7 @@ class TestSyncAfterPurge(MeshTestBase):
 
     def _node(self, node: str) -> tuple[Path, str]:
         db = self.tmp / f"{node}.db"
-        conn = sqlite3.connect(db)
+        conn = mesh.connect(db)
         conn.executescript(BASE_SCHEMA)
         mesh.ensure_schema(conn)
         conn.close()
@@ -630,10 +654,10 @@ class TestSyncAfterPurge(MeshTestBase):
             "stop_reason": "end_turn", "input_tokens": 1, "output_tokens": 1,
             "cache_read_tokens": 0, "cache_creation_tokens": 0,
             "cwd": "/tmp", "git_branch": "main", "model_key": "claude-opus-4-8",
+            "machine_id": node,
         })
         with mesh._db(db) as conn:
-            event_id = mesh.emit_event(conn, node, "turn", payload)
-            conn.execute("UPDATE oplog SET created_at = ? WHERE event_id = ?", (at, event_id))
+            mesh.emit_event(conn, node, "turn", payload)
             mesh._project_turn(conn, payload)
 
     def _pull(self, db: Path, node: str, peer: str) -> int:
@@ -690,7 +714,7 @@ class TestSyncAfterPurge(MeshTestBase):
         self.assertEqual(event_count(db_b), 1)
         self.assertEqual(turn_sessions(db_b), {"old", "new"})  # usage is untouched
 
-    def test_purged_history_stays_purged_even_from_a_peer_ignoring_since(self):
+    def test_purged_history_is_not_pulled_back(self):
         db_a, peer_a = self._node("nodeA")
         db_b, _ = self._node("nodeB")
         self._turn(db_a, "nodeA", "old", days_ago=40)
@@ -698,11 +722,6 @@ class TestSyncAfterPurge(MeshTestBase):
         self._pull(db_b, "nodeB", peer_a)
         with mesh._db(db_b) as conn:
             hook.purge_old_records(conn, 30)
-        orig = mesh._get_json
-        self.addCleanup(setattr, mesh, "_get_json", orig)
-        # Releases up to 0.0.5 do not know the `since` parameter.
-        mesh._get_json = lambda peer, path, timeout=5.0: orig(
-            peer, path.replace("&since=", "&ignored="), timeout)
         self._pull(db_b, "nodeB", peer_a)
         self.assertEqual(turn_sessions(db_b), {"new"})
 
@@ -764,22 +783,17 @@ class TestTwoNodeConvergence(MeshTestBase):
             conn = sqlite3.connect(path)
             try:
                 return conn.execute(
-                    "SELECT session_id, turn_id, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens FROM turns ORDER BY session_id, turn_id"
-                ).fetchall()
-            finally:
-                conn.close()
-
-        def tool_rows(path: Path):
-            conn = sqlite3.connect(path)
-            try:
-                return conn.execute(
-                    "SELECT uid, session_id, turn_id, tool_name, exit_code, error FROM tool_calls ORDER BY uid"
+                    "SELECT session_id, turn_id, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, machine_id, tool_counts FROM turns ORDER BY session_id, turn_id"
                 ).fetchall()
             finally:
                 conn.close()
 
         self.assertEqual(turn_rows(db_a), turn_rows(db_b))
-        self.assertEqual(tool_rows(db_a), tool_rows(db_b))
+        # Counts per tool travel with the turn; the calls themselves do not.
+        for path, own in ((db_a, 3), (db_b, 2)):
+            conn = sqlite3.connect(path)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM tool_calls").fetchone()[0], own)
+            conn.close()
 
         # Second round converges with nothing new to apply.
         mesh.DB_PATH = db_a
@@ -814,40 +828,15 @@ class TestTwoNodeConvergence(MeshTestBase):
                     (session_id, turn_id, "2026-06-26T10:30:00+00:00", "claude-opus-4-8", model_id),
                 )
                 turn_pk = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-                tool_call_id = conn.execute(
+                conn.execute(
                     """INSERT INTO tool_calls (
                             uid, turn_pk, session_id, turn_id, recorded_at,
                             tool_name, tool_input, exit_code, error)
                         VALUES (?, ?, ?, ?, ?, 'Bash', '{}', 0, NULL)""",
                     (f"{node_id}-tc-{session_id}", turn_pk, session_id, turn_id,
                      "2026-06-26T10:30:00+00:00"),
-                ).lastrowid
-                conn.commit()
-                turn_row = conn.execute(
-                    """SELECT t.session_id, t.turn_id, t.recorded_at, t.stop_reason,
-                              t.input_tokens, t.output_tokens, t.cache_read_tokens,
-                              t.cache_creation_tokens, t.cwd, t.git_branch, m.model_key
-                         FROM turns t LEFT JOIN models m ON t.model_id = m.id
-                         WHERE t.id = ?""",
-                    (turn_pk,),
-                ).fetchone()
-                turn_payload = mesh.turn_payload(dict(zip([
-                    "session_id", "turn_id", "recorded_at", "stop_reason",
-                    "input_tokens", "output_tokens", "cache_read_tokens",
-                    "cache_creation_tokens", "cwd", "git_branch", "model_key"
-                ], turn_row)))
-                mesh.emit_event(conn, node_id, "turn", turn_payload)
-                tool_row = conn.execute(
-                    """SELECT uid, session_id, turn_id, recorded_at, tool_name,
-                              tool_input, exit_code, error
-                         FROM tool_calls WHERE id = ?""",
-                    (tool_call_id,),
-                ).fetchone()
-                mesh.emit_event(conn, node_id, "tool_call", mesh.tool_call_payload(dict(zip([
-                    "uid", "session_id", "turn_id", "recorded_at", "tool_name",
-                    "tool_input", "exit_code", "error"
-                ], tool_row))))
-                conn.commit()
+                )
+                mesh.backfill(conn, node_id)
             finally:
                 conn.close()
 
@@ -855,16 +844,7 @@ class TestTwoNodeConvergence(MeshTestBase):
             conn = sqlite3.connect(path)
             try:
                 return conn.execute(
-                    "SELECT session_id, turn_id, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens FROM turns ORDER BY session_id, turn_id"
-                ).fetchall()
-            finally:
-                conn.close()
-
-        def fetch_tool_rows(path: Path):
-            conn = sqlite3.connect(path)
-            try:
-                return conn.execute(
-                    "SELECT uid, session_id, turn_id, tool_name, exit_code, error FROM tool_calls ORDER BY uid"
+                    "SELECT session_id, turn_id, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, machine_id, tool_counts FROM turns ORDER BY session_id, turn_id"
                 ).fetchall()
             finally:
                 conn.close()
@@ -878,7 +858,6 @@ class TestTwoNodeConvergence(MeshTestBase):
         mesh.sync_with_peer(cfg_b, f"127.0.0.1:{port_a}")
 
         self.assertEqual(fetch_turn_rows(db_a), fetch_turn_rows(db_b))
-        self.assertEqual(fetch_tool_rows(db_a), fetch_tool_rows(db_b))
 
         port_c = self._serve(cfg_c, db_c)
         add_activity(db_c, "nodeC", "c2", "turn-2")
@@ -896,8 +875,6 @@ class TestTwoNodeConvergence(MeshTestBase):
 
         self.assertEqual(fetch_turn_rows(db_a), fetch_turn_rows(db_b))
         self.assertEqual(fetch_turn_rows(db_b), fetch_turn_rows(db_c))
-        self.assertEqual(fetch_tool_rows(db_a), fetch_tool_rows(db_b))
-        self.assertEqual(fetch_tool_rows(db_b), fetch_tool_rows(db_c))
         self.assertEqual(event_count(db_a), event_count(db_b))
         self.assertEqual(event_count(db_b), event_count(db_c))
 
@@ -998,24 +975,13 @@ class TestTwoNodeConvergence(MeshTestBase):
             conn = sqlite3.connect(path)
             try:
                 return conn.execute(
-                    "SELECT session_id, turn_id, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens FROM turns ORDER BY session_id, turn_id"
-                ).fetchall()
-            finally:
-                conn.close()
-
-        def fetch_tool_rows(path: Path):
-            conn = sqlite3.connect(path)
-            try:
-                return conn.execute(
-                    "SELECT uid, session_id, turn_id, tool_name, exit_code, error FROM tool_calls ORDER BY uid"
+                    "SELECT session_id, turn_id, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, machine_id, tool_counts FROM turns ORDER BY session_id, turn_id"
                 ).fetchall()
             finally:
                 conn.close()
 
         self.assertEqual(fetch_turn_rows(db_a), fetch_turn_rows(db_b))
         self.assertEqual(fetch_turn_rows(db_b), fetch_turn_rows(db_joiner))
-        self.assertEqual(fetch_tool_rows(db_a), fetch_tool_rows(db_b))
-        self.assertEqual(fetch_tool_rows(db_b), fetch_tool_rows(db_joiner))
         self.assertEqual(event_count(db_a), event_count(db_b))
         self.assertEqual(event_count(db_b), event_count(db_joiner))
 

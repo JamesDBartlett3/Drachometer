@@ -12,11 +12,16 @@ Run with:  python -m unittest discover -s tests
 import json
 import re
 import shutil
+import sqlite3
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import drachometer_common as common  # noqa: E402
+
 HTML_SOURCE = (ROOT / "drachometer-dashboard.html").read_text(encoding="utf-8")
 
 HOSTILE = '<img src=x onerror="alert(1)"><script>alert(2)</script>'
@@ -80,6 +85,138 @@ console.log("ok");
         result = subprocess.run([node, "-e", script], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), ["30", "", ""])
+
+
+def js(name: str) -> str:
+    """Source of one top-level function (or const) of the dashboard page."""
+    match = re.search(rf"      (?:function {name}\(.*?\n      \}}|const {name} = .*?;)\n",
+                      HTML_SOURCE, re.S)
+    assert match, f"{name} not found in drachometer-dashboard.html"
+    return match.group(0)
+
+
+def run_js(test: unittest.TestCase, script: str):
+    node = shutil.which("node")
+    if not node:
+        test.skipTest("node not available")
+    result = subprocess.run([node, "-e", script], capture_output=True, text=True, encoding="utf-8")
+    test.assertEqual(result.returncode, 0, result.stderr)
+    return json.loads(result.stdout)
+
+
+class UsageQueryTest(unittest.TestCase):
+    """USAGE_SQL merges turns with the hourly totals of purged ones."""
+
+    def setUp(self):
+        self.conn = sqlite3.connect(":memory:")
+        self.addCleanup(self.conn.close)
+        common.ensure_base_schema(self.conn)
+        self.sql = re.search(r"const USAGE_SQL = `(.*?)`", HTML_SOURCE, re.S).group(1)
+
+    def _turn(self, machine, session, at, number=1, tokens=10):
+        self.conn.execute(
+            "INSERT INTO turns (session_id, turn_id, recorded_at, input_tokens, machine_id,"
+            " session_start, tool_counts) VALUES (?, ?, ?, ?, ?, ?, '{\"Bash\":1}')",
+            (session, f"turn-{number}", at, tokens, machine, number == 1))
+
+    def _usage(self, columns, where="1=1"):
+        self.conn.commit()
+        self.conn.executescript(self.sql)
+        return self.conn.execute(f"SELECT {columns} FROM usage WHERE {where}").fetchall()
+
+    def test_an_hour_is_read_from_turns_or_totals_never_both(self):
+        for hour in ("08", "09"):
+            for i in range(3):
+                self._turn("a", f"s{hour}{i}", f"2026-01-01T{hour}:0{i}:00.5+00:00")
+        common.refresh_hourly_totals(self.conn, "a")
+        everything = [(6, 60, 6)]
+        columns = "SUM(turns), SUM(input_tokens), SUM(session_starts)"
+        self.assertEqual(self._usage(columns), everything)
+        self.assertEqual(self._usage("COUNT(*)", "is_total"), [(0,)])
+        # Purged in full, then an hour of which only some turns have arrived.
+        self.conn.execute("DELETE FROM turns WHERE recorded_at < '2026-01-01T09'")
+        self.assertEqual(self._usage(columns), everything)
+        self.conn.execute("DELETE FROM turns WHERE session_id = 's091'")
+        self.assertEqual(self._usage(columns), everything)
+        self.assertEqual(self._usage("recorded_at, tool_counts", "is_total"),
+                         [("2026-01-01T08:00:00+00:00", '{"Bash":3}'),
+                          ("2026-01-01T09:00:00+00:00", '{"Bash":3}')])
+
+    def test_turns_newer_than_the_totals_count(self):
+        self._turn("a", "s1", "2026-01-01T08:00:00+00:00")
+        common.refresh_hourly_totals(self.conn, "a")
+        self._turn("a", "s2", "2026-01-01T08:30:00+00:00")
+        self.assertEqual(self._usage("SUM(turns), MAX(is_total)"), [(2, 0)])
+
+    def test_machines_do_not_hide_each_other(self):
+        for machine in ("a", "b"):
+            self._turn(machine, f"s-{machine}", "2026-01-01T08:00:00+00:00")
+            common.refresh_hourly_totals(self.conn, machine)
+        self.conn.execute("DELETE FROM turns WHERE machine_id = 'a'")
+        self.assertEqual(self._usage("machine_id, turns, is_total", "1=1 ORDER BY machine_id"),
+                         [("a", 1, 1), ("b", 1, 0)])
+
+    def test_a_session_spanning_the_purge_counts_once(self):
+        self._turn("a", "s", "2026-01-01T08:00:00+00:00", number=1)
+        common.refresh_hourly_totals(self.conn, "a")
+        self.conn.execute("DELETE FROM turns")
+        self._turn("a", "s", "2026-02-01T08:00:00+00:00", number=2)
+        self.assertEqual(self._usage("SUM(turns), SUM(session_starts)"), [(2, 1)])
+
+
+class MachinesAndToolsTest(unittest.TestCase):
+    def test_machine_names(self):
+        rows = [{"machine_id": "bbbbbbbb1", "name": "laptop"}, {"machine_id": "aaaaaaaa1", "name": "laptop"},
+                {"machine_id": "cccccccc1", "name": None}, {"machine_id": "dddddddd1", "name": "desk"}]
+        machines = run_js(self, js("machineList") + f"""
+            console.log(JSON.stringify(machineList({json.dumps(rows)}, "dddddddd1")));""")
+        self.assertEqual([m["name"] for m in machines],
+                         ["desk", "laptop (aaaaaaaa)", "laptop (bbbbbbbb)", "machine cccccccc"])
+        self.assertEqual([m["isLocal"] for m in machines], [True, False, False, False])
+
+    def test_tool_rows(self):
+        turn = {"turns": 1, "is_total": 0, "input_tokens": 10}
+        rows = [{**turn, "tool_counts": '{"Bash":2,"Read":1}'}, {**turn, "tool_counts": None},
+                {**turn, "tool_counts": "broken"},
+                {**turn, "turns": 5, "is_total": 1, "tool_counts": '{"Bash":7}'}]
+        tools = run_js(self, "const costOf = () => 1;" + "".join(
+            js(n) for n in ("blankAgg", "addTurn", "toolCountsOf", "computeToolRows")) + f"""
+            console.log(JSON.stringify(computeToolRows({json.dumps(rows)})));""")
+        self.assertEqual([(t["tool_name"], t["n"], t["input_tokens"], t["partial"]) for t in tools],
+                         [("Bash", 9, 10, True), ("Read", 1, 10, False)])
+
+    def _warning(self, needs_update, peers, newest="0.0.7"):
+        warning = {"this_machine": {"name": "desk", "version": "0.0.6", "needs_update": needs_update},
+                   "newest_version": newest, "peers": peers}
+        return run_js(self, js("versionWarningText") + f"""
+            console.log(JSON.stringify(versionWarningText({json.dumps(warning)})));""")
+
+    def test_version_warning_names_what_to_update(self):
+        laptop = {"reason": "version", "name": "laptop", "version": "0.0.5", "needs_update": True}
+        silent = {"reason": "version", "name": None, "address": "10.0.0.9:9874", "version": None,
+                  "needs_update": True}
+        server = {"reason": "version", "name": "server", "version": "0.0.7", "needs_update": False}
+        text = self._warning(False, [laptop, silent], newest="0.0.6")
+        self.assertIn("Not syncing with laptop, 10.0.0.9:9874:", text)
+        self.assertIn("Update needed on laptop (v0.0.5), 10.0.0.9:9874 (version unknown).", text)
+        self.assertNotIn("this machine", text)
+        text = self._warning(True, [laptop, server])
+        self.assertIn("Update needed on this machine (v0.0.6), laptop (v0.0.5).", text)
+        self.assertIn("newest version in this mesh is v0.0.7", text)
+
+    def test_warning_about_a_clone(self):
+        text = self._warning(False, [{"reason": "same_machine_id", "name": "vm2"}])
+        self.assertIn("new-machine-id", text)
+        self.assertNotIn("Update needed", text)
+
+    def test_no_warning(self):
+        self.assertEqual(run_js(self, js("versionWarningText") + """
+            console.log(JSON.stringify(versionWarningText(null)));"""), "")
+
+    def test_names_from_other_machines_are_escaped(self):
+        for field in ("s.machine", "t.machine", "m.name", "m.id"):
+            self.assertIn(f"${{esc({field})}}", HTML_SOURCE)
+        self.assertNotRegex(HTML_SOURCE, r"\$\{(s\.machine|t\.machine|m\.name)\}")
 
 
 @unittest.skipIf(shutil.which("node") is None, "node not available")

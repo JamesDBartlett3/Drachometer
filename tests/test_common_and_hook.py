@@ -226,7 +226,7 @@ class ParseRetentionDaysTest(unittest.TestCase):
 class PurgeOldRecordsTest(unittest.TestCase):
     def _seeded_conn(self):
         conn = sqlite3.connect(":memory:")
-        conn.executescript(common.BASE_SCHEMA_DDL)
+        common.ensure_base_schema(conn)
         now = datetime.now(timezone.utc)
         old = (now - timedelta(days=40)).isoformat()
         recent = (now - timedelta(days=1)).isoformat()
@@ -272,8 +272,6 @@ class PurgeOldRecordsTest(unittest.TestCase):
         # re-projected) deleted turns/tool_calls -- purged history resurrected.
         conn = self._seeded_conn()
         try:
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS mesh_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             now = datetime.now(timezone.utc)
             old = (now - timedelta(days=40)).isoformat()
             recent = (now - timedelta(days=1)).isoformat()
@@ -297,8 +295,9 @@ class PurgeOldRecordsTest(unittest.TestCase):
             conn.close()
 
     def test_purge_without_mesh_tables_still_purges_base_tables(self):
-        # A pre-mesh database has no oplog/mesh_meta; purging must not fail.
+        # Databases that never joined a mesh have no compaction list.
         conn = self._seeded_conn()
+        conn.execute("DROP TABLE oplog")
         try:
             hook.purge_old_records(conn, 30)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 1)

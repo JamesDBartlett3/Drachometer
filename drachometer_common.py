@@ -7,7 +7,9 @@ already drifted) across the hook, the mesh module, and the installer:
 - the offline fallback model-tier pricing and the drachometer-pricing.json
   overlay kept fresh by the update-pricing workflow,
 - model attribute inference (tier, display name, version, provider, prices),
-- the base SQLite schema (models / turns / tool_calls / mesh oplog).
+- the base SQLite schema (models / turns / tool_calls / mesh oplog),
+- this machine's identity, and which machine each row belongs to,
+- hourly usage totals, which outlive the detail that retention purges.
 
 Every component imports this module from the install directory (the installer
 copies all files into one place), so the copies can never diverge again.
@@ -15,12 +17,17 @@ copies all files into one place), so the copies can never diverge again.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import socket
 import sqlite3
 import stat
 import tempfile
+import uuid
+from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Offline fallback pricing (USD per 1M tokens), kept in sync with
@@ -39,7 +46,7 @@ PRICING_KEYS = ("input", "output", "cache_read", "cache_create")
 # Bumped whenever ensure_base_schema() learns something new; the hook checks
 # PRAGMA user_version first so it can skip the (much larger) DDL path on every
 # invocation of a database this version of the schema has already prepared.
-SCHEMA_USER_VERSION = 2
+SCHEMA_USER_VERSION = 3
 
 MODEL_INSERT_SQL = """
 INSERT INTO models (
@@ -113,6 +120,39 @@ CREATE INDEX IF NOT EXISTS idx_oplog_lamport        ON oplog(lamport);
 CREATE INDEX IF NOT EXISTS idx_oplog_created_at     ON oplog(created_at);
 """
 
+# Which machine used what. usage_hourly keeps one row per machine, UTC hour,
+# model, folder and branch. The owning machine computes its rows and numbers
+# every change (rev), so peers can ask for "everything after rev N"; rev 0
+# marks a stand-in computed by another machine, which any real row replaces.
+MACHINE_SCHEMA_DDL = """
+CREATE TABLE IF NOT EXISTS mesh_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS machines (
+    machine_id TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS usage_hourly (
+    machine_id            TEXT    NOT NULL,
+    hour                  TEXT    NOT NULL,
+    model_key             TEXT    NOT NULL,
+    cwd                   TEXT    NOT NULL,
+    git_branch            TEXT    NOT NULL,
+    turns                 INTEGER NOT NULL,
+    session_starts        INTEGER NOT NULL,
+    input_tokens          INTEGER NOT NULL,
+    output_tokens         INTEGER NOT NULL,
+    cache_read_tokens     INTEGER NOT NULL,
+    cache_creation_tokens INTEGER NOT NULL,
+    tool_counts           TEXT    NOT NULL,
+    rev                   INTEGER NOT NULL,
+    PRIMARY KEY (machine_id, hour, model_key, cwd, git_branch)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_hourly_rev ON usage_hourly(machine_id, rev);
+"""
+
 # Columns added after the schema above first shipped; ALTER ... ADD COLUMN is
 # idempotent-by-exception because SQLite has no IF NOT EXISTS for columns.
 TURNS_EXTRA_COLUMNS: list[tuple[str, str]] = [
@@ -120,6 +160,9 @@ TURNS_EXTRA_COLUMNS: list[tuple[str, str]] = [
     ("git_branch", "TEXT"),
     ("model", "TEXT"),
     ("model_id", "INTEGER REFERENCES models(id)"),
+    ("machine_id", "TEXT"),
+    ("tool_counts", "TEXT"),  # canonical JSON: {"Bash": 3, "Read": 1}
+    ("session_start", "INTEGER"),  # 1 on the first turn of its session
 ]
 
 
@@ -209,6 +252,21 @@ def ensure_model_row(conn: sqlite3.Connection, model_key: str | None) -> int | N
     return insert_model_row(conn, key, infer_model_attributes(key))
 
 
+def ensure_machine_schema(conn: sqlite3.Connection) -> None:
+    """Add the per-machine tables and any missing ``turns`` columns."""
+    conn.executescript(MACHINE_SCHEMA_DDL)
+    for col, typedef in TURNS_EXTRA_COLUMNS:
+        try:
+            conn.execute(f"ALTER TABLE turns ADD COLUMN {col} {typedef}")
+        except sqlite3.OperationalError:
+            pass
+    try:
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_turns_machine ON turns(machine_id, recorded_at)")
+    except sqlite3.OperationalError:
+        pass  # no turns table yet
+
+
 def ensure_base_schema(conn: sqlite3.Connection, backfill_model_ids: bool = True) -> None:
     """Create/upgrade the base schema and stamp PRAGMA user_version.
 
@@ -218,11 +276,7 @@ def ensure_base_schema(conn: sqlite3.Connection, backfill_model_ids: bool = True
     it can prompt the user for prices of unknown models).
     """
     conn.executescript(BASE_SCHEMA_DDL)
-    for col, typedef in TURNS_EXTRA_COLUMNS:
-        try:
-            conn.execute(f"ALTER TABLE turns ADD COLUMN {col} {typedef}")
-        except sqlite3.OperationalError:
-            pass
+    ensure_machine_schema(conn)
     try:
         conn.execute("ALTER TABLE tool_calls ADD COLUMN uid TEXT")
     except sqlite3.OperationalError:
@@ -241,6 +295,385 @@ def ensure_base_schema(conn: sqlite3.Connection, backfill_model_ids: bool = True
                 conn.execute("UPDATE turns SET model_id = ? WHERE id = ?", (model_id, turn_pk))
     conn.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")
     conn.commit()
+
+
+def is_synthetic_session(session_id: str | None) -> bool:
+    """True for reserved ``__dunder__`` session ids (installer smoke tests and
+    the like), which never count as usage."""
+    return bool(session_id) and session_id.startswith("__") and session_id.endswith("__")
+
+
+# --------------------------------------------------------------------------- #
+# Machine identity
+# --------------------------------------------------------------------------- #
+def _read_app_version() -> str:
+    data = _read_json_object(Path(__file__).resolve().parent / "drachometer-version.json")
+    return str(data.get("version") or "")
+
+
+MACHINE_PATH = Path.home() / ".claude" / "drachometer-machine.json"
+MESH_CONFIG_PATH = Path.home() / ".claude" / "drachometer-mesh.json"
+LOCAL_MACHINE_KEY = "local_machine_id"  # in mesh_meta, for the dashboard
+# In mesh_meta: detail recorded before this was purged by the retention window.
+PURGED_BEFORE_KEY = "compaction_watermark"
+
+
+def _read_json_object(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+# Read once: a long-running server must report the version of the code it runs,
+# not of files an update has since put on disk.
+APP_VERSION = _read_app_version()
+
+
+def _os_fingerprint() -> str | None:
+    """Hash of the operating system's own installation id, or None.
+
+    Only used to notice that ~/.claude was copied to another computer. It is
+    not the machine id: CPU serials are often blank or shared by a whole model
+    line, and cloned VMs share this one too.
+    """
+    try:
+        if os.name == "nt":
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography", 0,
+                winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+            ) as key:
+                raw = str(winreg.QueryValueEx(key, "MachineGuid")[0])
+        else:
+            raw = Path("/etc/machine-id").read_text(encoding="utf-8").strip()
+    except (OSError, ImportError):
+        return None
+    return hashlib.sha256(f"drachometer:{raw}".encode("utf-8")).hexdigest()[:32] if raw else None
+
+
+def _create_exclusively(path: Path, payload: dict) -> bool:
+    """Create ``path`` in one step, or return False if it already exists.
+    Several hooks can start at once and must agree on a single id."""
+    if path.exists():
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2) + "\n")
+        if os.name == "nt":
+            os.rename(tmp_name, path)  # refuses to replace an existing file
+        else:
+            os.link(tmp_name, path)
+        return True
+    except FileExistsError:
+        return False
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+
+
+def new_machine_identity(machine_id: str | None = None) -> dict:
+    return {
+        "machine_id": machine_id or uuid.uuid4().hex,
+        "name": socket.gethostname() or "unnamed machine",
+        "fingerprint": _os_fingerprint(),
+    }
+
+
+def machine_identity() -> dict:
+    """This machine's ``{"machine_id", "name", ...}``, created on first use.
+
+    An existing mesh node keeps its node id. If ~/.claude was copied here from
+    another computer, this one gets an id of its own so the two do not mix.
+    """
+    stored = _read_json_object(MACHINE_PATH)
+    if not (isinstance(stored.get("machine_id"), str) and stored["machine_id"]):
+        node_id = _read_json_object(MESH_CONFIG_PATH).get("node_id")
+        created = new_machine_identity(node_id if isinstance(node_id, str) else None)
+        if _create_exclusively(MACHINE_PATH, created):
+            return created
+        stored = _read_json_object(MACHINE_PATH)  # another process was faster
+        if not (isinstance(stored.get("machine_id"), str) and stored["machine_id"]):
+            write_json_atomic(MACHINE_PATH, created)  # the file is damaged
+            return created
+    current = new_machine_identity(stored["machine_id"])
+    known, now = stored.get("fingerprint"), current["fingerprint"]
+    if known and now and known != now:
+        # Derived, not random: hooks running at the same time must agree.
+        copied = f"{stored['machine_id']}:{now}".encode("utf-8")
+        current["machine_id"] = hashlib.sha256(copied).hexdigest()[:32]
+    elif now is None:
+        current["fingerprint"] = known
+    if current != stored:
+        write_json_atomic(MACHINE_PATH, current)
+    return current
+
+
+def get_meta(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM mesh_meta WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO mesh_meta(key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+
+
+def record_machine_name(conn: sqlite3.Connection, machine_id: str, name: str,
+                        updated_at: str | None = None) -> None:
+    """Remember a machine's display name; the most recent one wins."""
+    updated_at = updated_at or datetime.now(timezone.utc).isoformat()
+    held = conn.execute(
+        "SELECT name, updated_at FROM machines WHERE machine_id = ?", (machine_id,)).fetchone()
+    if held and (held[0] == name or held[1] >= updated_at):
+        return
+    conn.execute("INSERT OR REPLACE INTO machines(machine_id, name, updated_at) VALUES (?, ?, ?)",
+                 (machine_id, name, updated_at))
+
+
+def register_local_machine(conn: sqlite3.Connection, identity: dict) -> None:
+    """Tell the database which machine it lives on. The first call also gives
+    rows from before machine ids existed an owner. Cheap when nothing changed."""
+    machine_id, name = identity["machine_id"], identity.get("name") or "unnamed machine"
+    known = conn.execute("SELECT name FROM machines WHERE machine_id = ?", (machine_id,)).fetchone()
+    if get_meta(conn, LOCAL_MACHINE_KEY) == machine_id and known and known[0] == name:
+        return
+    record_machine_name(conn, machine_id, name)
+    assign_machine_ids(conn, machine_id)
+    refresh_hourly_totals(conn, machine_id)
+    set_meta(conn, LOCAL_MACHINE_KEY, machine_id)
+    conn.commit()
+
+
+def prepare_database(conn: sqlite3.Connection) -> dict:
+    """Upgrade the schema if needed and register this machine; returns its
+    identity. Every process that writes usage calls this first."""
+    if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_USER_VERSION:
+        ensure_base_schema(conn)
+    identity = machine_identity()
+    register_local_machine(conn, identity)
+    return identity
+
+
+# --------------------------------------------------------------------------- #
+# Row ownership and per-turn tool counts
+# --------------------------------------------------------------------------- #
+def assign_machine_ids(conn: sqlite3.Connection, default_machine: str) -> None:
+    """Fill in ``machine_id``, ``session_start`` and ``tool_counts`` on turns
+    that lack them.
+
+    The owner comes from the turn's replication event, else from another turn
+    of the same session (a session runs on one machine), else the default.
+    """
+    missing = conn.execute(
+        "SELECT id, session_id, turn_id FROM turns WHERE machine_id IS NULL").fetchall()
+    if missing:
+        _link_tool_calls(conn)
+        by_turn: dict[tuple, str] = {}
+        by_session: dict[str, str] = {}
+        for origin, payload in conn.execute(
+            "SELECT origin_node, payload FROM oplog WHERE entity = 'turn'"
+        ):
+            try:
+                event = json.loads(payload)
+                session_id, turn_id = event["session_id"], event["turn_id"]
+            except (ValueError, KeyError, TypeError):
+                continue
+            by_turn[(session_id, turn_id)] = origin
+            by_session[session_id] = origin
+        conn.executemany(
+            "UPDATE turns SET machine_id = ? WHERE id = ?",
+            [(by_turn.get((session_id, turn_id)) or by_session.get(session_id) or default_machine,
+              turn_pk) for turn_pk, session_id, turn_id in missing],
+        )
+    conn.execute(
+        """UPDATE turns SET session_start = NOT EXISTS (
+               SELECT 1 FROM turns e WHERE e.session_id = turns.session_id
+               AND (e.recorded_at, e.id) < (turns.recorded_at, turns.id))
+           WHERE session_start IS NULL""")
+    counts: dict[int, Counter] = {}
+    for turn_pk, tool_name, count in conn.execute(
+        """SELECT tc.turn_pk, tc.tool_name, COUNT(*)
+           FROM tool_calls tc JOIN turns t ON t.id = tc.turn_pk
+           WHERE t.tool_counts IS NULL AND tc.tool_name IS NOT NULL
+           GROUP BY tc.turn_pk, tc.tool_name"""
+    ):
+        counts.setdefault(turn_pk, Counter())[tool_name] = count
+    conn.executemany("UPDATE turns SET tool_counts = ? WHERE id = ?",
+                     [(encode_tool_counts(c), turn_pk) for turn_pk, c in counts.items()])
+
+
+def _link_tool_calls(conn: sqlite3.Connection) -> None:
+    """Attach every tool call to the turn it ran in: the first one recorded at
+    or after it in its session.
+
+    The numbers in ``turn_id`` can't tell. They grow with every tool result, so
+    a turn's calls carry lower numbers than the turn itself, and releases up to
+    0.0.5 attached most calls to the turn before. Calls after a session's last
+    turn stay unattached: that turn may still be running.
+    """
+    conn.execute(
+        """UPDATE tool_calls SET turn_pk = (
+               SELECT t.id FROM turns t
+               WHERE t.session_id = tool_calls.session_id
+                 AND t.recorded_at >= tool_calls.recorded_at
+               ORDER BY t.recorded_at, t.id LIMIT 1)"""
+    )
+
+
+def encode_tool_counts(counts: dict) -> str:
+    return json.dumps(counts, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def decode_tool_counts(text: object) -> dict[str, int]:
+    try:
+        data = json.loads(text) if isinstance(text, str) else None
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items() if type(v) is int and v > 0}
+
+
+def update_tool_counts(conn: sqlite3.Connection, turn_pk: int) -> str:
+    counts = dict(conn.execute(
+        "SELECT tool_name, COUNT(*) FROM tool_calls "
+        "WHERE turn_pk = ? AND tool_name IS NOT NULL GROUP BY tool_name", (turn_pk,)))
+    encoded = encode_tool_counts(counts)
+    conn.execute("UPDATE turns SET tool_counts = ? WHERE id = ?", (encoded, turn_pk))
+    return encoded
+
+
+# --------------------------------------------------------------------------- #
+# Hourly totals
+# --------------------------------------------------------------------------- #
+_TOTAL_VALUES = ("turns", "session_starts", "input_tokens", "output_tokens",
+                 "cache_read_tokens", "cache_creation_tokens", "tool_counts")
+_EMPTY_TOTALS = (0, 0, 0, 0, 0, 0, "{}")
+TOTALS_COLUMNS = ("machine_id", "hour", "model_key", "cwd", "git_branch", *_TOTAL_VALUES, "rev")
+
+
+def hour_of(recorded_at: str) -> str:
+    return recorded_at[:13]  # "2026-12-24T21"; timestamps are ISO-8601 UTC
+
+
+def store_totals_row(conn: sqlite3.Connection, row: tuple) -> bool:
+    """Insert one usage_hourly row unless a same-or-newer revision is held."""
+    marks = ", ".join("?" * len(TOTALS_COLUMNS))
+    updates = ", ".join(f"{c} = excluded.{c}" for c in (*_TOTAL_VALUES, "rev"))
+    cur = conn.execute(
+        f"INSERT INTO usage_hourly ({', '.join(TOTALS_COLUMNS)}) VALUES ({marks}) "
+        "ON CONFLICT(machine_id, hour, model_key, cwd, git_branch) DO UPDATE SET "
+        f"{updates} WHERE excluded.rev > usage_hourly.rev", row)
+    return cur.rowcount > 0
+
+
+def refresh_hourly_totals(conn: sqlite3.Connection, machine_id: str,
+                          hours: set[str] | None = None, force: bool = False,
+                          stand_in: bool = False) -> int:
+    """Recompute ``machine_id``'s totals from its turns; returns rows changed.
+
+    An hour that has fewer turns than its stored total was purged (or its turns
+    have not arrived yet), so the total is kept. ``force`` overrides that when
+    a turn is known to have moved out of the hour. ``stand_in`` is for another
+    machine's turns: it only fills hours that have no total at all.
+    """
+    where, params = "t.machine_id = ?", [machine_id]
+    if hours is not None:
+        # ":" .. ";" is exactly the range of timestamps starting with the hour.
+        where += " AND (" + (" OR ".join(
+            ["(t.recorded_at >= ? AND t.recorded_at < ?)"] * len(hours)) or "0") + ")"
+        params += [bound for hour in sorted(hours) for bound in (hour + ":", hour + ";")]
+    rows = conn.execute(
+        f"""SELECT t.recorded_at, COALESCE(m.model_key, t.model, ''), COALESCE(t.cwd, ''),
+                   COALESCE(t.git_branch, ''), t.session_id, t.tool_counts,
+                   t.session_start, t.input_tokens, t.output_tokens,
+                   t.cache_read_tokens, t.cache_creation_tokens
+            FROM turns t LEFT JOIN models m ON m.id = t.model_id WHERE {where}""", params)
+    live: dict[str, dict[tuple, list]] = {}
+    for recorded_at, model, cwd, branch, session_id, tools, *counts in rows:
+        if is_synthetic_session(session_id):
+            continue
+        total = live.setdefault(hour_of(recorded_at), {}).setdefault(
+            (model, cwd, branch), [0, 0, 0, 0, 0, 0, Counter()])
+        for i, value in enumerate((1, *counts)):
+            total[i] += value or 0
+        total[6].update(decode_tool_counts(tools))
+
+    stored: dict[str, dict[tuple, tuple]] = {}
+    in_hours = "" if hours is None else f" AND hour IN ({', '.join('?' * len(hours))})"
+    for hour, model, cwd, branch, *values in conn.execute(
+        f"SELECT hour, model_key, cwd, git_branch, {', '.join(_TOTAL_VALUES)} "
+        f"FROM usage_hourly WHERE machine_id = ?{in_hours}", (machine_id, *sorted(hours or ()))
+    ):
+        stored.setdefault(hour, {})[(model, cwd, branch)] = tuple(values)
+
+    next_rev = 0 if stand_in else 1 + (conn.execute(
+        "SELECT MAX(rev) FROM usage_hourly WHERE machine_id = ?", (machine_id,)).fetchone()[0] or 0)
+    changed = 0
+    for hour in sorted(live if hours is None else hours):
+        new, old = live.get(hour, {}), stored.get(hour, {})
+        fewer = sum(t[0] for t in new.values()) < sum(t[0] for t in old.values())
+        if (stand_in and old) or (fewer and not force):
+            continue
+        for key in sorted(new.keys() | old.keys()):
+            total = new.get(key)
+            values = (*total[:6], encode_tool_counts(total[6])) if total else _EMPTY_TOTALS
+            if values != old.get(key):
+                store_totals_row(conn, (machine_id, hour, *key, *values, next_rev))
+                next_rev += 0 if stand_in else 1
+                changed += 1
+    return changed
+
+
+def merge_own_totals(conn: sqlite3.Connection, machine_id: str, rows: list[tuple],
+                     from_peer: bool) -> None:
+    """Merge another copy of this machine's own totals into this database.
+
+    Needed after the database was reset (peers then hold newer totals than we
+    do) and when an old copy is imported. For each key the row covering more
+    turns wins. Every row that peers may not have yet gets a new revision, or
+    they would never ask for it.
+    """
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    held = {row[1:5]: row for row in conn.execute(
+        f"SELECT {', '.join(TOTALS_COLUMNS)} FROM usage_hourly WHERE machine_id = ?", (machine_id,))}
+    theirs = {row[1:5]: row for row in rows}
+    known_to_peers = theirs if from_peer else held
+    next_rev = 1 + max((row[-1] for row in (*held.values(), *rows)), default=0)
+    conn.execute("DELETE FROM usage_hourly WHERE machine_id = ?", (machine_id,))
+    for key in sorted(held.keys() | theirs.keys()):
+        best = max((r[key] for r in (theirs, held) if key in r), key=lambda row: row[5])
+        known = known_to_peers.get(key)
+        if known and known[:-1] == best[:-1]:
+            store_totals_row(conn, known)
+        else:
+            store_totals_row(conn, (*best[:-1], next_rev))
+            next_rev += 1
+
+
+def save_totals_before_purge(conn: sqlite3.Connection, cutoff: str) -> None:
+    """Make sure every turn recorded before ``cutoff`` is counted in a total."""
+    local = get_meta(conn, LOCAL_MACHINE_KEY)
+    hours: dict[str, set[str]] = {}
+    for machine_id, hour in conn.execute(
+        "SELECT DISTINCT COALESCE(machine_id, ?), substr(recorded_at, 1, 13) "
+        "FROM turns WHERE recorded_at < ?", (local, cutoff)
+    ):
+        if machine_id:
+            hours.setdefault(machine_id, set()).add(hour)
+    for machine_id, machine_hours in hours.items():
+        ordered = sorted(machine_hours)
+        for i in range(0, len(ordered), 200):  # stay below SQLite's variable limit
+            refresh_hourly_totals(conn, machine_id, set(ordered[i:i + 200]),
+                                  stand_in=machine_id != local)
 
 
 def _write_backup(path: Path) -> None:
