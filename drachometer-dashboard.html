@@ -1289,7 +1289,7 @@
       }
 
       let DB = null;
-      let charts = {};
+      const charts = {};
       let dateRange = "all";
       let dateFrom = null,
         dateTo = null;
@@ -1672,11 +1672,6 @@
             (row.cache_creation_tokens || 0) * p.cacheCreate) /
           1e6
         );
-      }
-
-      function destroyCharts() {
-        Object.values(charts).forEach((c) => c.destroy());
-        charts = {};
       }
 
       // --- Multi-sort state ---
@@ -2405,8 +2400,75 @@
         el.style.top = y + "px";
       }
 
+      // Where the bars and points of a chart have to start in order to move from
+      // what it shows now to what `next` shows, matched by label. Null if the
+      // two have no label in common, like days and hours.
+      function startPositions(chart, next) {
+        const [along, across] = next.options.indexAxis === "y" ? ["y", "x"] : ["x", "y"];
+        const shown = new Map(chart.data.labels.map((label, i) => [label, i]));
+        const was = next.data.labels.map((label) => shown.get(label));
+        if (was.every((i) => i === undefined)) return null;
+        // A new label starts between its neighbors, or beyond the edge.
+        const place = (i) => {
+          let left = i;
+          let right = i;
+          while (left >= 0 && was[left] === undefined) left--;
+          while (right < was.length && was[right] === undefined) right++;
+          if (left < 0) return was[right] - (right - i);
+          if (right === was.length) return was[left] + (i - left);
+          return left === right
+            ? was[i]
+            : was[left] + ((was[right] - was[left]) * (i - left)) / (right - left);
+        };
+        const metas = new Map(
+          chart.data.datasets.map((ds, d) => [ds.label ?? d, chart.getDatasetMeta(d)]),
+        );
+        const zero = chart.scales[across].getPixelForValue(0);
+        return next.data.datasets.map((ds, d) => {
+          const meta = metas.get(ds.label ?? d);
+          return ds.data.map((value, i) => {
+            const element = meta?.data[was[i]];
+            if (element) return { x: element.x, y: element.y, base: element.base };
+            if (next.type !== "line") return { [across]: zero, base: zero };
+            return {
+              [along]: chart.scales[along].getPixelForValue(place(i)),
+              // Out of view until now, or a line that was not there: zero.
+              [across]: meta ? chart.scales[across].getPixelForValue(value) : zero,
+            };
+          });
+        });
+      }
+
+      // Creates a chart, or changes the one that is there, so that only the
+      // difference is animated.
+      function drawChart(name, config) {
+        let starts = null;
+        const from = (prop) => ({
+          from: (ctx) => {
+            const start = starts?.[ctx.datasetIndex]?.[ctx.dataIndex]?.[prop];
+            return Number.isFinite(start) ? start : undefined;
+          },
+        });
+        config.options.animations = { x: from("x"), y: from("y"), base: from("base") };
+        const chart = charts[name];
+        if (!chart) {
+          charts[name] = new Chart(document.getElementById(`chart-${name}`), config);
+          return;
+        }
+        starts = startPositions(chart, config);
+        // The same dataset objects: what the legend hides stays hidden.
+        const datasets = new Map(chart.data.datasets.map((ds, d) => [ds.label ?? d, ds]));
+        chart.data.labels = config.data.labels;
+        chart.data.datasets = config.data.datasets.map((ds, d) =>
+          Object.assign(datasets.get(ds.label ?? d) || {}, ds),
+        );
+        chart.options = config.options;
+        if (!starts) chart.stop();
+        chart.update(starts ? undefined : "none");
+        starts = null; // anything animated later starts from where it is
+      }
+
       function render() {
-        destroyCharts();
         chartDefaults();
 
         const tw = turnsWhere();
@@ -2645,7 +2707,7 @@
           i < wfData.length - 1 ? bar[1] : null,
         );
 
-        charts.daily = new Chart(document.getElementById("chart-daily"), {
+        drawChart("daily", {
           type: "bar",
           data: {
             labels: wfLabels,
@@ -2715,7 +2777,7 @@
                 ctx2.textAlign = "center";
                 ctx2.fillStyle = cssVar("--text", "#e2e4ea");
                 meta.data.forEach((bar, i) => {
-                  const v = wfData[i];
+                  const v = chart.data.datasets[0].data[i];
                   const val = v[1] - v[0];
                   if (val < 0.005) return;
                   ctx2.fillText("$" + val.toFixed(2), bar.x, bar.y - 6);
@@ -2771,7 +2833,7 @@
           });
           tierColor = (tier) => byTier[tier];
         }
-        charts.cost = new Chart(document.getElementById("chart-cost"), {
+        drawChart("cost", {
           type: "line",
           data: {
             labels: timeBuckets,
@@ -2861,7 +2923,7 @@
                 : palette[(i - vars.length) % palette.length];
             });
 
-        charts.tools = new Chart(document.getElementById("chart-tools"), {
+        drawChart("tools", {
           type: "bar",
           data: {
             labels: tools.map((t) => t.tool_name),
@@ -2917,7 +2979,7 @@
           ? "Cache Hit Rate by Hour"
           : "Cache Hit Rate by Day";
 
-        charts.cache = new Chart(document.getElementById("chart-cache"), {
+        drawChart("cache", {
           type: "line",
           data: {
             labels: cacheDaily.map((d) => d.bucket),
@@ -3395,8 +3457,10 @@
               locateFile: (f) =>
                 `https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.12.0/${f}`,
             });
+          // Keep the old one until the new one is here: a click may need it.
+          const bytes = new Uint8Array(await resp.arrayBuffer());
           if (DB) DB.close();
-          DB = new sqlJs.Database(new Uint8Array(await resp.arrayBuffer()));
+          DB = new sqlJs.Database(bytes);
           prepareDb();
           render();
         } catch {}

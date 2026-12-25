@@ -312,6 +312,62 @@ class ThemeTest(unittest.TestCase):
                 self.assertEqual(result["asked"], [])
 
 
+class ChartStartPositionsTest(unittest.TestCase):
+    """Charts animate from what they show now. Here 10 pixels are one label
+    wide, and one unit of value is one pixel up from 100."""
+
+    def _starts(self, old: dict, labels: list, datasets: list, **config) -> list:
+        return run_js(self, f"""
+            const old = {json.dumps(old)};
+            const along = (i) => 10 * i, across = (v) => 100 - v;
+            const flipped = {json.dumps(config.get("indexAxis"))} === "y";
+            const point = (i, v) => flipped ? {{ y: along(i), x: across(v), base: 100 }}
+                                            : {{ x: along(i), y: across(v), base: 100 }};
+            const scales = [along, across].map((getPixelForValue) => ({{ getPixelForValue }}));
+            const chart = {{
+              data: old, scales: flipped ? {{ y: scales[0], x: scales[1] }} : {{ x: scales[0], y: scales[1] }},
+              getDatasetMeta: (d) => ({{ data: old.datasets[d].data.map((v, i) => point(i, v)) }}) }};
+            {js("startPositions")}
+            console.log(JSON.stringify(startPositions(chart, {{
+              type: {json.dumps(config.get("type", "line"))},
+              options: {{ indexAxis: {json.dumps(config.get("indexAxis"))} }},
+              data: {{ labels: {json.dumps(labels)}, datasets: {json.dumps(datasets)} }} }})));""")
+
+    def _line(self, labels: str, values: list, old_labels: str, old_values: list) -> list:
+        [starts] = self._starts(
+            {"labels": list(old_labels), "datasets": [{"label": "Opus", "data": old_values}]},
+            list(labels), [{"label": "Opus", "data": values}])
+        return [(p["x"], 100 - p["y"]) for p in starts] if starts else starts
+
+    def test_changed_values_start_from_the_previous_ones(self):
+        self.assertEqual(self._line("abc", [1, 9, 3], "abc", [1, 2, 3]), [(0, 1), (10, 2), (20, 3)])
+
+    def test_shorter_and_longer_ranges_zoom(self):
+        self.assertEqual(self._line("cd", [3, 4], "abcd", [1, 2, 3, 4]), [(20, 3), (30, 4)])
+        # What comes into view starts beyond the edge, with its own value.
+        self.assertEqual(self._line("abcde", [1, 2, 3, 4, 5], "cd", [3, 4]),
+                         [(-20, 1), (-10, 2), (0, 3), (10, 4), (20, 5)])
+        self.assertEqual(self._line("abc", [1, 2, 3], "ac", [1, 3]), [(0, 1), (5, 2), (10, 3)])
+
+    def test_nothing_in_common(self):
+        old = {"labels": ["Mon"], "datasets": [{"label": "Opus", "data": [1]}]}
+        self.assertIsNone(self._starts(old, ["13:00"], [{"label": "Opus", "data": [1]}]))
+        self.assertIsNone(self._starts(old, [], []))
+
+    def test_new_line_starts_at_zero(self):
+        old = {"labels": ["a", "b"], "datasets": [{"label": "Opus", "data": [5, 6]}]}
+        haiku, opus = self._starts(old, ["a", "b"], [
+            {"label": "Haiku", "data": [1, 2]}, {"label": "Opus", "data": [7, 8]}])
+        self.assertEqual([(p["x"], p["y"]) for p in haiku], [(0, 100), (10, 100)])
+        self.assertEqual([(p["x"], p["y"]) for p in opus], [(0, 95), (10, 94)])
+
+    def test_bars_follow_their_tool_to_another_rank(self):
+        [starts] = self._starts({"labels": ["Bash", "Read"], "datasets": [{"data": [9, 8]}]},
+                                ["Read", "Bash", "Edit"], [{"data": [10, 9, 1]}], type="bar", indexAxis="y")
+        self.assertEqual(starts, [{"x": 92, "y": 10, "base": 100}, {"x": 91, "y": 0, "base": 100},
+                                  {"x": 100, "base": 100}])
+
+
 class FolderRowsTest(unittest.TestCase):
     """Runs the page's folder tree under node."""
 
