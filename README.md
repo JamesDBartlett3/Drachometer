@@ -83,12 +83,15 @@ Displayed in a tabbed interface (Repositories / Folders / Sessions / Recent Turn
 
 - **Repositories** — token usage and cost rolled up to the repository level; expand a repo to see the same stats per git branch. Turns are grouped by repository root (resolved via git), so work done in a repo's subdirectories rolls up into that repo instead of appearing as separate entries. Directories outside any git repository are not listed; folders this machine cannot check (deleted, or recorded on another mesh machine) are listed by path. Optionally, Preferences can group repositories by their full name (`owner/repo`, taken from each repo's origin remote), so clones of the same repository in different locations merge into one row
 - **Folders** — the directory hierarchy as an expandable tree with usage rolled up at every level; root-level folders start expanded one level
-- **Sessions** — cost, tokens, model, directory, and branch per session
+- **Sessions** — cost, tokens, model, directory, and branch per session, plus the machine it ran on when the database holds more than one
 - **Recent Turns** — last 50 turns with full token breakdown
+
+Sessions and Recent Turns list individual turns, so turns removed by [data retention](#data-retention) are missing there. A note under the table says how many; every total still includes them.
 
 ### Interactive Features
 
 - **Date range slicer** — preset buttons (All, Today, 7d, 30d, 90d) and a Flatpickr date range picker in the header; selection persists across refreshes
+- **Machine picker** — with more than one machine in the database (see [Mesh Replication](#mesh-replication-lanvm)), a list in the header switches the whole dashboard between all machines, this machine, and any other single machine; the choice persists across reloads
 - **Hourly drill-down** — when a single date is selected, time-based charts automatically switch from daily to hourly granularity
 - **Multi-sort tables** — click any column header to sort; Ctrl+click to add secondary/tertiary sort columns (▲/▼ indicators with subscript priority)
 - **Rich chart tooltips** — hover over any chart element to see cost and full token breakdown (uncached input, output, cache read, cache create)
@@ -132,8 +135,8 @@ Each **model** row in the dimension table stores:
 
 The installer registers two Claude Code hooks:
 
-- **Stop** — fires after each assistant turn. Reads the transcript file to extract token usage, model, and stop reason. Upserts model metadata into the `models` table, then writes the turn row.
-- **PostToolUse** — fires after each tool call. Writes a row to the `tool_calls` table.
+- **Stop** — fires after each assistant turn. Reads the transcript file to extract token usage, model, and stop reason. Upserts model metadata into the `models` table, then writes the turn row with the ID of this machine and how often each tool was used, and updates the hourly totals.
+- **PostToolUse** — fires after each tool call. Writes a row to the `tool_calls` table. The next Stop in that session attaches it to its turn.
 
 On first run, the hook also starts a lightweight HTTP server (port 9873) that serves the dashboard and reads directly from the live database.
 The installer now detects the installed version and runs migrations automatically before files are copied.
@@ -222,7 +225,10 @@ turns
 ├─ cwd                   TEXT
 ├─ git_branch            TEXT
 ├─ model                 TEXT
-└─ model_id              INTEGER REFERENCES models(id)
+├─ model_id              INTEGER REFERENCES models(id)
+├─ machine_id            TEXT      -- the machine the turn ran on
+├─ tool_counts           TEXT      -- JSON, e.g. {"Bash": 3, "Read": 1}
+└─ session_start         INTEGER   -- 1 on the first turn of its session
    UNIQUE(session_id, turn_id)
 
 tool_calls
@@ -236,6 +242,23 @@ tool_calls
 ├─ exit_code   INTEGER
 └─ error       TEXT
 
+usage_hourly                       -- totals per hour; kept when turns are purged
+├─ machine_id            TEXT
+├─ hour                  TEXT      -- UTC, e.g. 2026-12-24T21
+├─ model_key             TEXT
+├─ cwd                   TEXT
+├─ git_branch            TEXT
+├─ turns, session_starts, input_tokens, output_tokens,
+│  cache_read_tokens, cache_creation_tokens   INTEGER
+├─ tool_counts           TEXT
+└─ rev                   INTEGER   -- grows with every change; peers fetch what is newer
+   PRIMARY KEY(machine_id, hour, model_key, cwd, git_branch)
+
+machines
+├─ machine_id TEXT PRIMARY KEY
+├─ name       TEXT NOT NULL
+└─ updated_at TEXT NOT NULL
+
 schema_migrations
 └─ version TEXT PRIMARY KEY
 
@@ -243,6 +266,8 @@ Relationships
 ├─ tool_calls.turn_pk -> turns.id
 └─ turns.model_id -> models.id
 ```
+
+The machine columns, `usage_hourly`, and `machines` need no SQL script. The installer, the hook, and the dashboard server all add them on first use and fill them in from the existing rows.
 
 Recommended manual upgrade procedure (if you run SQL migration directly):
 
@@ -323,13 +348,20 @@ You can automatically purge old records by setting a retention window (in days):
 - Add `"token_usage_retention_days": 30` to `~/.claude/settings.json`, or
 - Set `TOKEN_USAGE_RETENTION_DAYS=30` in the environment where Claude Code runs.
 
-When configured, the hook deletes `turns` and `tool_calls` rows older than the retention window each time it runs. Leave the setting empty (or set it to `0`) to keep everything — a retention value of `0` is treated as disabled, never as a zero-day window (which would delete all existing records), matching the mesh oplog retention's `0 = disabled` convention.
+When configured, the hook deletes `turns` and `tool_calls` rows older than the retention window each time it runs. Before it does, it saves **hourly totals** per machine, model, directory, and branch: turns, sessions started, tokens, and tool counts. Those are never deleted, so the dashboard's totals and charts, including "All", stay the same after a purge. What a purge removes is the detail: individual turns, sessions, and tool inputs. The dashboard reads each hour either from its turns or from its total, never from both.
+
+- **Sessions** are counted by when they started if the selected range includes purged hours. A session you resume after all its turns were purged counts again.
+- Usage purged by version 0.0.5 or earlier is gone; those versions saved no totals.
+
+Each machine applies its own retention window. In a mesh the totals are shared, so machines with different windows still show the same numbers. Leave the setting empty (or set it to `0`) to keep everything — a retention value of `0` is treated as disabled, never as a zero-day window (which would delete all existing records), matching the mesh oplog retention's `0 = disabled` convention.
 
 ## Mesh Replication (LAN/VM)
 
 > **Status:** Configured from the dashboard. Off by default — single-node users are unaffected.
 
-Mesh replication lets several machines on the same trusted network share one combined view of your Claude Code usage. Each node keeps its own local database and they converge toward the union of everyone's history.
+Mesh replication lets several machines on the same trusted network share one combined view of your Claude Code usage. Each node keeps its own local database and they converge toward the union of everyone's history. The dashboard's machine picker shows all machines together or any one of them.
+
+**All machines in a mesh must run the same Drachometer version.** See [Updating a mesh](#updating-a-mesh).
 
 Mesh is now set up **from the dashboard**, not during installation. Open the dashboard and use the **hamburger menu (☰) to the left of the logo → “Configure Local Mesh Network.”**
 
@@ -340,15 +372,43 @@ Mesh is now set up **from the dashboard**, not during installation. Open the das
 
 ### Threat model
 
-**The mesh assumes the LAN it runs on is physically secure and that no untrusted device is allowed to connect to it.** Every device on the network is trusted. There is no authentication and no encryption, so anything that can reach the mesh port can read the replicated usage history (including working directories and tool inputs, such as the commands Claude ran) and add records to it.
+**The mesh assumes the LAN it runs on is physically secure and that no untrusted device is allowed to connect to it.** Every device on the network is trusted. There is no authentication and no encryption, so anything that can reach the mesh port can read the replicated usage history (including machine names, working directories, and branch names) and add records to it.
 
 **The mesh ID is for identification and routing, not security.** It lets several meshes run on the same subnet without corrupting each other's databases. It is not a password: nodes send it in plain text when they scan and sync, and it is not meant to keep anyone out.
 
 Where that assumption does not hold, such as on public, guest, or shared Wi-Fi, turn the mesh off before connecting (**Leave** in the dashboard, or the `disable` command). Never expose the mesh port to the internet; restrict it to your LAN/VM subnet with your [firewall](#firewall).
 
+### What is shared
+
+| Data | Synced? |
+| ---- | ------- |
+| Turns: tokens, model, directory, branch, time, and how often each tool was used | Yes, in full |
+| Hourly totals | Yes, including for turns that were purged |
+| Machine ID and name | Yes |
+| Individual tool calls, including tool inputs such as the commands Claude ran | **No.** They stay on the machine that made them |
+
+Versions up to 0.0.5 did sync tool inputs. Updating removes them from the data a machine offers to others, but rows that already reached another machine stay in that machine's `tool_calls` table.
+
+### Updating a mesh
+
+Every time a node connects or reconnects to another, both state their version. If the versions differ, or one does not state it, they do not sync, and the dashboard shows a warning naming the machines that need the update. A ⚠ also appears in the header indicator. Versions up to 0.0.5 do not state theirs when they connect, so they always count as outdated.
+
+Nothing is lost in the meantime: each machine keeps recording its own usage. Once all of them run the same version they catch up on their own.
+
+### Machine IDs
+
+Each machine gives itself a random ID on first use, stored in `~/.claude/drachometer-machine.json` together with its host name; a machine that was already in a mesh keeps its node ID. The ID is not derived from hardware. A hash of the operating system's own installation ID is stored next to it, so if `~/.claude` is copied to another computer, that one notices and gets a new ID.
+
+A cloned disk or VM image can share both. When two such machines meet, they refuse to sync and the dashboard says so. Run this on one of them, then restart its dashboard server:
+
+```powershell
+python "$HOME/.claude/hooks/drachometer/drachometer_mesh.py" new-machine-id
+```
+
 ### How it works
 
-- Every local write to `turns`/`tool_calls` also appends an immutable event to an append-only `oplog`, keyed by a **content hash** so applying the same event twice is a no-op.
+- Every turn the hook writes also appends an immutable event to an append-only `oplog`, keyed by a **content hash** so applying the same event twice is a no-op.
+- Hourly totals are written only by the machine they describe and carry a revision number, so peers fetch just the rows that changed.
 - Nodes gossip over plain HTTP using **pull-based anti-entropy**: a node compares a fingerprint of the events it holds from each origin with its peers' and fetches only the events it is missing. No broker and no third-party dependencies.
 - Every gossip round, each node also re-announces itself to every peer it knows (a heartbeat) and, once a peer has been unreachable for a few rounds, rescans the subnet that peer used to be on. Together these recover a peer whose address changed (e.g. a VM's NAT subnet was regenerated) as long as at least one side can still reach the other.
 - Because each Claude Code session runs on a single machine, `session_id` partitions writes by node, so merging is a conflict-free **union**. The rare case of the same turn re-logged is resolved last-writer-wins by timestamp.
@@ -371,7 +431,8 @@ When you belong to a mesh, a small indicator appears just to the right of **Drac
 
 - a **gray/green dot** — green when at least one peer is connected, gray otherwise;
 - a **sync icon** that animates while a sync round is in progress, plus the usual success/failure icons;
-- **`{n} peer(s) connected`.**
+- **`{n} peer(s) connected`**;
+- a **⚠** when a machine is refused, for example because it runs another version.
 
 Clicking any part of the indicator opens the Settings modal on the Mesh tab, which also shows mesh details: active peers on the current network, your one-click share string (mesh id + this machine's address), the current listen binding, current-mesh uptime, and the mean time between a new record and its complete propagation to all active nodes (rolling window of the last 15 records).
 
@@ -397,6 +458,7 @@ python "$HOME/.claude/hooks/drachometer/drachometer_mesh.py" status          # c
 python "$HOME/.claude/hooks/drachometer/drachometer_mesh.py" import OTHER.db  # merge an offline database file
 python "$HOME/.claude/hooks/drachometer/drachometer_mesh.py" compact --dry-run  # preview retention-based oplog compaction
 python "$HOME/.claude/hooks/drachometer/drachometer_mesh.py" migrate         # sync mesh schema metadata after upgrades
+python "$HOME/.claude/hooks/drachometer/drachometer_mesh.py" new-machine-id  # give a cloned machine its own ID
 python "$HOME/.claude/hooks/drachometer/drachometer_mesh.py" disable          # stop replicating (history preserved)
 ```
 
@@ -414,7 +476,9 @@ The simulation is fully self-contained and headless: both simulated nodes run th
 - discovery reports whether a presented mesh id matches, and matches only for the right mesh;
 - the handshake proves node identity, and every data endpoint rejects a wrong mesh id (403);
 - initial sync converges both nodes' oplogs in both directions, and replicated turns project faithfully;
-- new records emitted mid-test propagate, with tool calls linked to their turns;
+- new records emitted mid-test propagate with their tool counts, while tool inputs stay on the machine that made them;
+- hourly totals reach the peer and outlive a purge;
+- a node with another version, or none, is refused;
 - last-writer-wins (a newer update replaces, a stale one is suppressed) and re-syncing applies nothing;
 - reserved `__dunder__` session ids never materialize on peers;
 - every stored event's id equals its content hash, and an event with a forged id is refused end-to-end.
@@ -443,7 +507,7 @@ New-NetFirewallRule -DisplayName "Drachometer mesh" -Direction Inbound -Protocol
 
 ### Recovery
 
-A new or long-offline node converges automatically on the next gossip round — its first anti-entropy pass pulls the full event history (the bootstrap snapshot), and subsequent rounds catch up incrementally. If a node's database is lost, reinstall, re-`join` the mesh with the same mesh id, and it will re-pull everyone's history. Diagnostics are written to `~/.claude/drachometer-mesh.log`.
+A new or long-offline node converges automatically on the next gossip round — its first anti-entropy pass pulls the full event history (the bootstrap snapshot), and subsequent rounds catch up incrementally. If a node's database is lost, reinstall, re-`join` the mesh with the same mesh id, and it will re-pull everyone's history, including the hourly totals its peers hold. Diagnostics are written to `~/.claude/drachometer-mesh.log`.
 
 ## Keep-Alive Scheduled Task (Windows, Optional)
 
@@ -503,6 +567,7 @@ After install, the source folder can be deleted. Everything runs from:
 ~/.claude/hooks/drachometer/drachometer-pricing.json    # Per-tier model pricing
 ~/.claude/hooks/drachometer/drachometer-version.json    # Installed version metadata
 ~/.claude/drachometer.db          # SQLite database
+~/.claude/drachometer-machine.json # This machine's ID and name
 ~/.claude/drachometer-mesh.json   # Mesh config (only if mesh is enabled)
 ~/.claude/drachometer-mesh.log    # Mesh diagnostics (only if mesh is enabled)
 ~/.claude/settings.json           # Hook registrations (merged, not replaced)
@@ -523,12 +588,12 @@ You can also open `drachometer-dashboard.html` directly in a browser and drag-an
    ```bash
    # Mac / Linux / WSL2
    rm -rf ~/.claude/hooks/drachometer/
-   rm ~/.claude/drachometer.db
+   rm ~/.claude/drachometer.db ~/.claude/drachometer-machine.json
    ```
    ```powershell
    # Windows PowerShell
    Remove-Item -Recurse -Force "$HOME/.claude/hooks/drachometer/"
-   Remove-Item "$HOME/.claude/drachometer.db"
+   Remove-Item "$HOME/.claude/drachometer.db", "$HOME/.claude/drachometer-machine.json"
    ```
 3. If you enabled mesh replication, also remove its config and log:
    ```bash
