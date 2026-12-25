@@ -244,6 +244,48 @@ class MachinesAndToolsTest(unittest.TestCase):
         self.assertNotRegex(HTML_SOURCE, r"\$\{(s\.machine|t\.machine|m\.name)\}")
 
 
+class FolderRowsTest(unittest.TestCase):
+    """Runs the page's folder tree under node."""
+
+    def _rows(self, *cwds: str, collapsed: tuple = ()) -> list:
+        functions = "".join(js(name) for name in (
+            "esc", "blankAgg", "addTurn", "normPath", "treeToggle", "buildFolderTree",
+            "commonFolder", "folderTreeToRows", "folderNameCell"))
+        return run_js(self, f"""
+            const costOf = () => 1, sortState = {{}};
+            const applySorts = (rows) => rows.sort((a, b) => (a.name < b.name ? -1 : 1));
+            const expandState = {{ collapsedFolders: new Set({json.dumps(collapsed)}) }};
+            {functions}
+            const tree = buildFolderTree({json.dumps(cwds)}.map((cwd) => ({{ cwd }})));
+            console.log(JSON.stringify(folderTreeToRows(tree).map((f) => {{
+              const text = folderNameCell(f).replace("</sup>", " | ").replace(/<[^>]*>/g, "");
+              return "  ".repeat(f.level) + text + " " + f.turns;
+            }})));""")
+
+    def test_everything_below_the_common_folder_is_open(self):
+        cwds = ("C:\\work\\me\\app", "C:\\work\\me\\app\\src\\deep\\er", "C:\\work\\me\\lib")
+        self.assertEqual(self._rows(*cwds), [
+            "C: &gt; work | ▼me 3", "  ▼app 2", "    ▼src 1", "      ▼deep 1", "        er 1", "  lib 1"])
+        self.assertEqual(self._rows(*cwds, collapsed=("C:/work/me/app",)), [
+            "C: &gt; work | ▼me 3", "  ▶app 2", "  lib 1"])
+
+    def test_a_folder_with_usage_of_its_own_is_never_folded_away(self):
+        self.assertEqual(self._rows("/home/me", "/home/me/app/src"), [
+            "/home | ▼me 2", "  ▼app 1", "    src 1"])
+
+    def test_each_drive_has_its_own_common_folder(self):
+        self.assertEqual(self._rows("C:/a/b", "D:/", "/srv/x/one", "/srv/x/two"), [
+            "D: 1", "C: &gt; a | b 1", "/srv | ▼x 2", "  one 1", "  two 1"])
+
+    def test_folder_names_are_escaped(self):
+        rows = run_js(self, "".join(map(js, ("esc", "treeToggle", "folderNameCell"))) + f"""
+            const f = {{ name: {json.dumps(HOSTILE)}, parents: [{json.dumps(HOSTILE)}],
+                         children: new Map(), level: 0 }};
+            console.log(JSON.stringify(folderNameCell(f)));""")
+        self.assertNotIn("<img", rows)
+        self.assertNotIn("<script", rows)
+
+
 @unittest.skipIf(shutil.which("node") is None, "node not available")
 class RepositoryRowsTest(unittest.TestCase):
     """Runs the page's repository grouping under node against a fake server.

@@ -879,6 +879,12 @@
         color: var(--muted);
         font-size: 10px;
       }
+      .folder-parents {
+        display: block;
+        color: var(--muted);
+        font-size: 10px;
+        line-height: 1.5;
+      }
       tr.branch-row td {
         color: var(--muted);
         background: rgba(0, 0, 0, 0.15);
@@ -1523,7 +1529,8 @@
       let activeTableTab = "repos";
       // Expansion state per visual. Folders starts as null and is seeded with
       // the root-level items (expanded by one level) the first time it renders.
-      const expandState = { repos: new Set(), folders: null };
+      // Repositories start collapsed, folders start open.
+      const expandState = { repos: new Set(), collapsedFolders: new Set() };
 
       // Columns whose raw values are numeric (sort by number, not string)
       const NUMERIC_KEYS = new Set([
@@ -1830,22 +1837,22 @@
   </table>`);
       }
 
-      // --- Folders matrix: cwd hierarchy, expandable, root expanded one level ---
+      // --- Folders matrix: cwd hierarchy, fully expanded until collapsed ---
       function buildFolderTree(turnRows) {
-        const root = { name: "", path: "", depth: -1, children: new Map(), ...blankAgg() };
+        const root = { children: new Map() };
         turnRows.forEach((r) => {
           const p = normPath(r.cwd);
           if (!p) return;
           const parts = p.split("/").filter(Boolean);
           let node = root;
           let acc = p.startsWith("/") ? "/" : "";
-          parts.forEach((part, i) => {
+          parts.forEach((part) => {
             acc = acc === "/" ? "/" + part : acc ? acc + "/" + part : part;
             if (!node.children.has(part)) {
               node.children.set(part, {
                 name: part,
                 path: acc,
-                depth: i,
+                used: false, // turns ran in this very folder
                 children: new Map(),
                 ...blankAgg(),
               });
@@ -1853,36 +1860,48 @@
             node = node.children.get(part);
             addTurn(node, r); // every ancestor rolls up its subtree
           });
+          node.used = true;
         });
         return root;
       }
 
-      function folderTreeToRows(root) {
-        // "Root expanded by 1 level": seed expansion with the top-level items
-        // so their immediate children are visible on first render.
-        if (expandState.folders === null) {
-          expandState.folders = new Set(
-            [...root.children.values()].map((c) => c.path),
-          );
+      // The lowest folder that contains everything below a top-level one (a
+      // drive, or /home), with the names of the folders above it.
+      function commonFolder(top) {
+        const parents = [];
+        let node = top;
+        while (!node.used && node.children.size === 1) {
+          parents.push(parents.length ? node.name : node.path);
+          [node] = node.children.values();
         }
+        return { ...node, parents };
+      }
+
+      function folderTreeToRows(root) {
         const out = [];
-        const walk = (node) => {
-          const children = applySorts([...node.children.values()], sortState.folders);
-          children.forEach((child) => {
-            out.push({ ...child, hasChildren: child.children.size > 0 });
-            if (child.children.size && expandState.folders.has(child.path)) walk(child);
+        const walk = (nodes, level) =>
+          applySorts(nodes, sortState.folders).forEach((node) => {
+            const open = !expandState.collapsedFolders.has(node.path);
+            out.push({ ...node, level, open });
+            if (open) walk([...node.children.values()], level + 1);
           });
-        };
-        walk(root);
+        walk([...root.children.values()].map(commonFolder), 0);
         return out;
+      }
+
+      function folderNameCell(f) {
+        const parents = f.parents?.length
+          ? `<sup class="folder-parents">${f.parents.map(esc).join(" &gt; ")}</sup>`
+          : "";
+        return `<td class="mono" style="padding-left:${10 + f.level * 16}px">${parents}${treeToggle(f.name, f.children.size > 0, f.open)}${esc(f.name)}</td>`;
       }
 
       function renderFolderTable() {
         const cols = matrixColumns();
         const rows = folderTreeToRows(buildFolderTree(lastAllTurns))
           .map(
-            (f) => `<tr class="${f.hasChildren ? "row-toggle" : ""}" data-folder-key="${esc(f.path)}" title="${esc(f.path)}">
-      <td class="mono" style="padding-left:${10 + f.depth * 16}px">${treeToggle(f.name, f.hasChildren, expandState.folders.has(f.path))}${esc(f.name)}</td>
+            (f) => `<tr class="${f.children.size ? "row-toggle" : ""}" data-folder-key="${esc(f.path)}" title="${esc(f.path)}">
+      ${folderNameCell(f)}
       ${usageCells(f)}
     </tr>`,
           )
@@ -2791,11 +2810,11 @@
           renderRepoTable();
           return;
         }
-        const folderRow = e.target.closest("tr[data-folder-key]");
+        const folderRow = e.target.closest("tr.row-toggle[data-folder-key]");
         if (folderRow) {
           const key = folderRow.dataset.folderKey;
-          if (expandState.folders.has(key)) expandState.folders.delete(key);
-          else expandState.folders.add(key);
+          const collapsed = expandState.collapsedFolders;
+          if (!collapsed.delete(key)) collapsed.add(key);
           renderFolderTable();
         }
       });
