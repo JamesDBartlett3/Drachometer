@@ -854,11 +854,17 @@ def update_session_usage(conn: sqlite3.Connection, machine_id: str, session_id: 
         return []
 
     purged_before = get_meta(conn, PURGED_BEFORE_KEY) or ""
-    times = [row[2] for row in turns]
+    def timestamp(at: str) -> float:
+        try:
+            return datetime.fromisoformat(at.replace("Z", "+00:00")).timestamp()
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+
+    times = [timestamp(row[2]) for row in turns]
     by_turn: dict[int, list[ApiCall]] = {}
     for call in calls:
         if call.at >= purged_before:  # older ones are in the hourly totals
-            by_turn.setdefault(bisect.bisect_left(times, call.at), []).append(call)
+            by_turn.setdefault(bisect.bisect_left(times, timestamp(call.at)), []).append(call)
 
     changed: dict[int, str] = {}  # turns.id -> recorded_at
     unclaimed = by_turn.pop(len(turns), [])

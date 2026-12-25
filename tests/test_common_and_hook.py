@@ -344,9 +344,9 @@ class SettingsBackupTest(unittest.TestCase):
         self.settings.write_text("{}", encoding="utf-8")
         default = access(self.settings)
         me = subprocess.run(["whoami"], capture_output=True, text=True, check=True).stdout.strip()
-        # S-1-5-7 (anonymous logon) is an entry that no new file has by itself.
+        # Everyone is an entry that no new file has without explicit inheritance.
         subprocess.run(["icacls", str(self.settings), "/inheritance:r", "/grant:r", f"{me}:F",
-                        "/grant", "*S-1-5-7:R"], capture_output=True, check=True)
+                        "/grant:r", "Everyone:(R)"], capture_output=True, check=True)
         chosen = access(self.settings)
         self.assertNotEqual(chosen, default)
         common.write_json_atomic(self.settings, {"a": 1})

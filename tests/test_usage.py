@@ -66,10 +66,9 @@ class TranscriptTestCase(test_mesh.MeshTestBase):
             "session_id": session, "transcript_path": str(self.project / f"{session}.jsonl")},
             self.me, **kwargs)
         if ago is not None:  # as if it had happened then
-            # ">=": the Windows clock of Python 3.12 and older stands still for 16 ms.
             self.conn.execute(
-                "UPDATE turns SET recorded_at = ? WHERE session_id = ? AND recorded_at >= ?",
-                (self._time(ago).replace("Z", "+00:00"), session, self.clock.isoformat()))
+                "UPDATE turns SET recorded_at = ? WHERE session_id = ?",
+                (self._time(ago).replace("Z", "+00:00"), session))
             self.conn.commit()
 
     def _catch_up(self, checked=None):
