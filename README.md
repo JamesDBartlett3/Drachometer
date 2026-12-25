@@ -79,6 +79,10 @@ That's it. Usage is logged automatically from that point on.
 
 ### Tables
 
+Displayed in a tabbed interface (Repositories / Folders / Sessions / Recent Turns); the active tab persists across reloads.
+
+- **Repositories** — token usage and cost rolled up to the repository level; expand a repo to see the same stats per git branch. Turns are grouped by repository root (resolved via git), so work done in a repo's subdirectories rolls up into that repo instead of appearing as separate entries. Directories outside any git repository are not listed; folders this machine cannot check (deleted, or recorded on another mesh machine) are listed by path. Optionally, Preferences can group repositories by their full name (`owner/repo`, taken from each repo's origin remote), so clones of the same repository in different locations merge into one row
+- **Folders** — the directory hierarchy as an expandable tree with usage rolled up at every level; root-level folders start expanded one level
 - **Sessions** — cost, tokens, model, directory, and branch per session
 - **Recent Turns** — last 50 turns with full token breakdown
 
@@ -88,7 +92,11 @@ That's it. Usage is logged automatically from that point on.
 - **Hourly drill-down** — when a single date is selected, time-based charts automatically switch from daily to hourly granularity
 - **Multi-sort tables** — click any column header to sort; Ctrl+click to add secondary/tertiary sort columns (▲/▼ indicators with subscript priority)
 - **Rich chart tooltips** — hover over any chart element to see cost and full token breakdown (uncached input, output, cache read, cache create)
-- **Live refresh** — the dashboard auto-updates via SSE when the database changes (no manual reload needed)
+- **Live refresh** — the dashboard auto-updates via SSE when the database changes (no manual reload needed); re-renders are debounced to at most one per 5-second window so active sessions don't make the visuals twitch
+- **Settings modal** — the hamburger menu opens a two-tab settings modal (Preferences with theme, usage-history retention, and repository grouping; Mesh Network for all mesh configuration); the "peers connected" pill opens the same modal on the Mesh tab
+- **Theme** — dark/light mode toggle in Preferences, plus a field to paste a [tweakcn](https://tweakcn.com/themes/community) theme link (or slug) for any community theme. A theme recolors the app around its primary color and overrides the Dark/Light toggle; chart colors are assigned in each visual's axis order (most-used tool, alphabetical model tiers, the waterfall's category order) starting with the primary, with the remaining datapoints colored by color-theory harmonies of it
+- **Mesh share string** — one-click copy of `<mesh-id> <lan-ip>:<port>`, which a peer can paste into their single "Join by mesh id" box (accepting the id, the address, or both)
+- **Listen interface selector** — choose which network interface/subnet the mesh listener binds to (all interfaces, loopback, or a detected NIC); changing it restarts the listener and keeps the advertised address (what peers and the share string use) consistent with the new interface
 - **Release update notice** — the dashboard checks GitHub Releases and shows a banner when a newer semver release is available
 - **Info tooltips** — hover over any card's info icon for an explanation of how to read that visual
 - **Local timezone** — all dates and times display in your browser's timezone
@@ -315,7 +323,7 @@ You can automatically purge old records by setting a retention window (in days):
 - Add `"token_usage_retention_days": 30` to `~/.claude/settings.json`, or
 - Set `TOKEN_USAGE_RETENTION_DAYS=30` in the environment where Claude Code runs.
 
-When configured, the hook deletes `turns` and `tool_calls` rows older than the retention window each time it runs.
+When configured, the hook deletes `turns` and `tool_calls` rows older than the retention window each time it runs. Leave the setting empty (or set it to `0`) to keep everything — a retention value of `0` is treated as disabled, never as a zero-day window (which would delete all existing records), matching the mesh oplog retention's `0 = disabled` convention.
 
 ## Mesh Replication (LAN/VM)
 
@@ -328,22 +336,31 @@ Mesh is now set up **from the dashboard**, not during installation. Open the das
 ### Scope and safety
 
 - **LAN/VM networks only.** This is designed for a home/lab network or a set of VMs. It is **out of scope** for the public internet/WAN.
-- **Not a security boundary.** There is no authentication and no TLS. The mesh identifier exists to prevent _accidental_ cross-merges between unrelated meshes that happen to share a LAN (coworkers, roommates) — not to keep data private. **Do not expose the mesh port to the internet.** Restrict it with your firewall to the LAN/VM subnet.
+- **Trusted networks only.** See the threat model below.
+
+### Threat model
+
+**The mesh assumes the LAN it runs on is physically secure and that no untrusted device is allowed to connect to it.** Every device on the network is trusted. There is no authentication and no encryption, so anything that can reach the mesh port can read the replicated usage history (including working directories and tool inputs, such as the commands Claude ran) and add records to it.
+
+**The mesh ID is for identification and routing, not security.** It lets several meshes run on the same subnet without corrupting each other's databases. It is not a password: nodes send it in plain text when they scan and sync, and it is not meant to keep anyone out.
+
+Where that assumption does not hold, such as on public, guest, or shared Wi-Fi, turn the mesh off before connecting (**Leave** in the dashboard, or the `disable` command). Never expose the mesh port to the internet; restrict it to your LAN/VM subnet with your [firewall](#firewall).
 
 ### How it works
 
 - Every local write to `turns`/`tool_calls` also appends an immutable event to an append-only `oplog`, keyed by a **content hash** so applying the same event twice is a no-op.
-- Nodes gossip over plain HTTP using **pull-based anti-entropy**: a node compares per-origin event counts with each peer and fetches only the events it is missing. No broker and no third-party dependencies.
+- Nodes gossip over plain HTTP using **pull-based anti-entropy**: a node compares a fingerprint of the events it holds from each origin with its peers' and fetches only the events it is missing. No broker and no third-party dependencies.
 - Every gossip round, each node also re-announces itself to every peer it knows (a heartbeat) and, once a peer has been unreachable for a few rounds, rescans the subnet that peer used to be on. Together these recover a peer whose address changed (e.g. a VM's NAT subnet was regenerated) as long as at least one side can still reach the other.
 - Because each Claude Code session runs on a single machine, `session_id` partitions writes by node, so merging is a conflict-free **union**. The rare case of the same turn re-logged is resolved last-writer-wins by timestamp.
 
 ### Enabling it (from the dashboard)
 
-Open the dashboard, click the **hamburger menu (☰)** to the left of the logo, and choose **“Configure Local Mesh Network.”** The configuration window:
+Open the dashboard, click the **hamburger menu (☰)** to the left of the logo (this opens the Settings modal), and switch to the **Mesh Network** tab — or just click the "peers connected" pill when you already belong to a mesh. The Mesh tab:
 
-- **Scans all local subnets on every enabled NIC** for existing mesh networks and lists any it finds, along with adjacent meshes that have at least one active node.
-- **Join an existing mesh:** pick a discovered mesh and enter the segment of its name that comes **after the final dash** (e.g. for `home-a1b2c3d4`, enter `a1b2c3d4`). This shared secret keeps unrelated meshes on the same LAN from accidentally merging.
+- **Scans all local subnets on every enabled NIC** for other Drachometer nodes. Nodes running *your* mesh are matched by id; nodes on other meshes are listed by address only.
+- **Join an existing mesh:** paste the mesh share string (`<mesh-id> <lan-ip>:<port>`) into the "Join by mesh id" box — the id, the address, or both, in one paste. Ask the mesh owner for theirs; it's one click to copy on their side. The id keeps separate meshes on the same LAN from merging; it is [not a secret](#threat-model).
 - **Create a new mesh:** give it a name and a new mesh id like `home-a1b2c3d4` is generated.
+- **Listen interface:** choose which NIC/subnet accepts mesh connections (all interfaces, loopback only, or a detected address); applying a change restarts the listener and updates the advertised address to match.
 - **Leave:** stop replicating. History is preserved and your node identity is kept for re-joining later.
 
 Only **one mesh can be joined at a time** — joining or creating a mesh automatically leaves the current one, even if it has no active peers.
@@ -356,7 +373,7 @@ When you belong to a mesh, a small indicator appears just to the right of **Drac
 - a **sync icon** that animates while a sync round is in progress, plus the usual success/failure icons;
 - **`{n} peer(s) connected`.**
 
-Clicking any part of the indicator opens the same configuration window, which also shows mesh details: active peers on the current network, adjacent meshes with at least one active node, current-mesh uptime, and the mean time between a new record and its complete propagation to all active nodes (rolling window of the last 15 records).
+Clicking any part of the indicator opens the Settings modal on the Mesh tab, which also shows mesh details: active peers on the current network, your one-click share string (mesh id + this machine's address), the current listen binding, current-mesh uptime, and the mean time between a new record and its complete propagation to all active nodes (rolling window of the last 15 records).
 
 ### Command line (optional)
 
@@ -382,6 +399,27 @@ python "$HOME/.claude/hooks/drachometer/drachometer_mesh.py" compact --dry-run  
 python "$HOME/.claude/hooks/drachometer/drachometer_mesh.py" migrate         # sync mesh schema metadata after upgrades
 python "$HOME/.claude/hooks/drachometer/drachometer_mesh.py" disable          # stop replicating (history preserved)
 ```
+
+### Self-test
+
+Verifies that the replication engine behaves according to spec by simulating a complete two-node mesh — handshake, discovery, and bidirectional record exchange — entirely in a sandbox:
+
+```powershell
+python "$HOME/.claude/hooks/drachometer/drachometer_mesh.py" self-test        # human-readable check report
+python "$HOME/.claude/hooks/drachometer/drachometer_mesh.py" self-test --json # machine-readable report (exit code 0/1)
+```
+
+The simulation is fully self-contained and headless: both simulated nodes run the real mesh HTTP handler on ephemeral loopback ports with throwaway databases in a temp directory and a throwaway mesh id. Your real database, mesh configuration, and mesh log are never read or written, so it is safe to run whether mesh is enabled, disabled, or unconfigured. It runs in well under a second and checks, among other things:
+
+- discovery reports whether a presented mesh id matches, and matches only for the right mesh;
+- the handshake proves node identity, and every data endpoint rejects a wrong mesh id (403);
+- initial sync converges both nodes' oplogs in both directions, and replicated turns project faithfully;
+- new records emitted mid-test propagate, with tool calls linked to their turns;
+- last-writer-wins (a newer update replaces, a stale one is suppressed) and re-syncing applies nothing;
+- reserved `__dunder__` session ids never materialize on peers;
+- every stored event's id equals its content hash, and an event with a forged id is refused end-to-end.
+
+A failed check prints the specifics; use `--json` in scripts or CI (the command exits non-zero on any failure).
 
 ### Phase 2 hardening
 

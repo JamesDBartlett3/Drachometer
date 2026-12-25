@@ -5,6 +5,7 @@ Stdlib unittest only -- no third-party dependencies, matching the project.
 Run with:  python -m unittest discover -s tests
 """
 
+import importlib.util
 import json
 import os
 import sqlite3
@@ -13,6 +14,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.request
@@ -21,6 +23,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import drachometer_mesh as mesh  # noqa: E402
+
+# The hook file uses dashes in its name, so it cannot be imported normally.
+_HOOK_SPEC = importlib.util.spec_from_file_location(
+    "drachometer_log_usage",
+    Path(__file__).resolve().parent.parent / "hooks" / "drachometer-log-usage.py",
+)
+hook = importlib.util.module_from_spec(_HOOK_SPEC)
+_HOOK_SPEC.loader.exec_module(hook)
 
 # Minimal slice of the production schema sufficient to exercise replication.
 BASE_SCHEMA = """
@@ -263,10 +273,12 @@ class TestEventIdentity(MeshTestBase):
                  "cache_creation_tokens": 0, "cwd": None, "git_branch": None,
                  "model_key": "claude-opus-4-8"}
         older = dict(newer, recorded_at="2026-06-26T08:00:00+00:00", input_tokens=1)
-        mesh.apply_event(conn, {"event_id": "e-new", "origin_node": "n", "lamport": 2,
+        mesh.apply_event(conn, {"event_id": mesh.event_id_for("turn", mesh._canonical(newer)),
+                                "origin_node": "n", "lamport": 2,
                                 "created_at": newer["recorded_at"], "entity": "turn",
                                 "op": "upsert", "payload": newer})
-        mesh.apply_event(conn, {"event_id": "e-old", "origin_node": "n", "lamport": 1,
+        mesh.apply_event(conn, {"event_id": mesh.event_id_for("turn", mesh._canonical(older)),
+                                "origin_node": "n", "lamport": 1,
                                 "created_at": older["recorded_at"], "entity": "turn",
                                 "op": "upsert", "payload": older})
         conn.commit()
@@ -274,6 +286,133 @@ class TestEventIdentity(MeshTestBase):
             "SELECT input_tokens FROM turns WHERE session_id='s1'").fetchone()[0]
         conn.close()
         self.assertEqual(tokens, 999)  # newer record wins regardless of apply order
+
+    def test_forged_event_id_is_rejected(self):
+        # event_id must equal the content hash of the payload; a peer that
+        # cannot prove an event's identity must not get it into the oplog.
+        dst = self.tmp / "dst.db"
+        conn = sqlite3.connect(dst)
+        conn.executescript(BASE_SCHEMA)
+        mesh.ensure_schema(conn)
+        payload = {"session_id": "s1", "turn_id": "turn-1",
+                   "recorded_at": "2026-06-26T12:00:00+00:00", "stop_reason": "end_turn",
+                   "input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0,
+                   "cache_creation_tokens": 0, "cwd": None, "git_branch": None,
+                   "model_key": "claude-opus-4-8"}
+        rejected = mesh.apply_event(conn, {"event_id": "0" * 40, "origin_node": "n",
+                                           "lamport": 1, "created_at": payload["recorded_at"],
+                                           "entity": "turn", "op": "upsert", "payload": payload})
+        conn.commit()
+        self.assertFalse(rejected)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM oplog").fetchone()[0], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        conn.close()
+
+    def test_malformed_events_are_rejected_not_fatal(self):
+        dst = self.tmp / "dst.db"
+        conn = sqlite3.connect(dst)
+        conn.executescript(BASE_SCHEMA)
+        mesh.ensure_schema(conn)
+        bad_events = [
+            {"origin_node": "n", "lamport": 1, "created_at": "2026-06-26T00:00:00+00:00",
+             "entity": "turn", "payload": "{}"},                                # no event_id
+            {"event_id": "x", "origin_node": "n", "lamport": "not-a-number",
+             "created_at": "2026-06-26T00:00:00+00:00", "entity": "turn", "payload": "{}"},
+            {"event_id": "x", "origin_node": "", "lamport": 1,
+             "created_at": "2026-06-26T00:00:00+00:00", "entity": "turn", "payload": "{}"},
+            {"event_id": "x", "origin_node": "n", "lamport": 1,
+             "created_at": "2026-06-26T00:00:00+00:00", "entity": "turn", "payload": "not-json"},
+            "not-even-a-dict",
+        ]
+        for ev in bad_events:
+            self.assertFalse(mesh.apply_event(conn, ev))
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM oplog").fetchone()[0], 0)
+        conn.close()
+
+    def _turn_event(self, **overrides):
+        payload = {"session_id": "s1", "turn_id": "turn-1",
+                   "recorded_at": "2026-06-26T12:00:00+00:00", "stop_reason": "end_turn",
+                   "input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0,
+                   "cache_creation_tokens": 0, "cwd": None, "git_branch": None,
+                   "model_key": "claude-opus-4-8"}
+        payload.update(overrides)
+        return {"event_id": mesh.event_id_for("turn", mesh._canonical(payload)),
+                "origin_node": "n", "lamport": 1, "created_at": payload["recorded_at"],
+                "entity": "turn", "op": "upsert", "payload": payload}
+
+    def test_hash_valid_event_with_wrong_typed_payload_field_is_rejected(self):
+        # A buggy/version-mismatched peer can emit a hash-valid event whose
+        # payload types are wrong; it used to raise mid-projection and roll
+        # back the whole sync batch, permanently halting replication.
+        dst = self.tmp / "dst.db"
+        conn = sqlite3.connect(dst)
+        conn.executescript(BASE_SCHEMA)
+        mesh.ensure_schema(conn)
+        for bad in ({"model_key": {"tier": "opus"}}, {"session_id": None},
+                    {"input_tokens": {"n": 1}}, {"stop_reason": ["end_turn"]}):
+            with self.subTest(bad=bad):
+                self.assertFalse(mesh.apply_event(conn, self._turn_event(**bad)))
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM oplog").fetchone()[0], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        conn.close()
+
+    def test_hash_valid_event_with_non_dict_payload_is_rejected(self):
+        # The payload JSON string can decode to any JSON value; a non-dict used
+        # to raise AttributeError in the well-typed check (payload.get) and
+        # crash-loop the sync batch. Must be rejected like a bad hash.
+        dst = self.tmp / "dst.db"
+        conn = sqlite3.connect(dst)
+        conn.executescript(BASE_SCHEMA)
+        mesh.ensure_schema(conn)
+        for decoded in (["not", "a", "dict"], "just a string", 42, None):
+            ev = {"event_id": mesh.event_id_for("turn", mesh._canonical(decoded)),
+                  "origin_node": "n", "lamport": 1,
+                  "created_at": "2026-06-26T00:00:00+00:00",
+                  "entity": "turn", "op": "upsert", "payload": json.dumps(decoded)}
+            with self.subTest(decoded=decoded):
+                self.assertFalse(mesh.apply_event(conn, ev))
+        # Same crash-loop class through the op envelope field: op sits outside
+        # the content hash and is bound into the oplog INSERT.
+        for bad_op in ({"smuggled": True}, [1, 2], None):
+            ev = self._turn_event()
+            ev["op"] = bad_op
+            with self.subTest(bad_op=bad_op):
+                self.assertFalse(mesh.apply_event(conn, ev))
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM oplog").fetchone()[0], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        conn.close()
+
+    def test_projection_failure_keeps_oplog_insert_and_skips_projection(self):
+        dst = self.tmp / "dst.db"
+        conn = sqlite3.connect(dst)
+        conn.executescript(BASE_SCHEMA)
+        mesh.ensure_schema(conn)
+        original = mesh._project_turn
+
+        def boom(conn, p):
+            raise RuntimeError("projection exploded")
+
+        mesh._project_turn = boom
+        try:
+            applied = mesh.apply_event(conn, self._turn_event())
+        finally:
+            mesh._project_turn = original
+        conn.commit()
+        self.assertFalse(applied)
+        # The event stays in the oplog (never re-fetched); only the
+        # turns/tool_calls projection was skipped.
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM oplog").fetchone()[0], 1)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        conn.close()
+
+    def test_peer_registry_rejects_invalid_advertise_addresses(self):
+        registry = mesh._PeerRegistry({"peers": []})
+        for bad in ("no-port", ":9874", "host:", "host:99999", "bad host:9874", 12345, ""):
+            registry.add(bad)
+        self.assertEqual(registry.all(), [])
+        registry.add("192.168.1.10:9874")
+        registry.add("mynode.home.arpa:9874")
+        self.assertEqual(registry.all(), ["192.168.1.10:9874", "mynode.home.arpa:9874"])
 
 
 class TestImportMerge(MeshTestBase):
@@ -344,6 +483,251 @@ class TestMeshPhaseTwoFeatures(MeshTestBase):
         self.assertEqual(metrics["alert"], "unreachable peers")
         self.assertIn("dedupe_rate", metrics)
         self.assertIn("conflict_rate", metrics)
+
+
+class TestCompactionWatermark(MeshTestBase):
+    """Retention must be sticky: once events are purged, anti-entropy must
+    never re-pull them from a peer that still holds copies."""
+
+    def _seed_oplog(self, db: Path, events: list[tuple[str, str]]):
+        conn = sqlite3.connect(db)
+        conn.executescript(BASE_SCHEMA)
+        mesh.ensure_schema(conn)
+        for i, (event_id, created_at) in enumerate(events):
+            conn.execute(
+                "INSERT INTO oplog (event_id, origin_node, lamport, created_at, entity, op, payload)"
+                " VALUES (?, 'nodeX', ?, ?, 'turn', 'upsert', '{}')",
+                (event_id, i, created_at),
+            )
+        conn.commit()
+        return conn
+
+    def test_watermark_is_advance_only(self):
+        db = self.tmp / "wm.db"
+        conn = self._seed_oplog(db, [])
+        try:
+            self.assertIsNone(mesh.compaction_watermark(conn))
+            mesh.record_compaction_watermark(conn, "2026-06-20T00:00:00+00:00")
+            # Loosening retention later must not move the watermark back.
+            mesh.record_compaction_watermark(conn, "2026-06-01T00:00:00+00:00")
+            self.assertEqual(mesh.compaction_watermark(conn), "2026-06-20T00:00:00+00:00")
+            mesh.record_compaction_watermark(conn, "2026-06-25T00:00:00+00:00")
+            self.assertEqual(mesh.compaction_watermark(conn), "2026-06-25T00:00:00+00:00")
+        finally:
+            conn.close()
+
+    def test_compact_oplog_remembers_exactly_what_it_deleted(self):
+        db = self.tmp / "compact-wm.db"
+        old_ts = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+        new_ts = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        conn = self._seed_oplog(db, [("old-1", old_ts), ("new-1", new_ts)])
+        try:
+            mesh.compact_oplog({"retention_days": 3, "retention_keep_per_origin": 1}, db_path=db)
+        finally:
+            conn.close()
+        conn = sqlite3.connect(db)
+        try:
+            self.assertEqual(
+                [r[0] for r in conn.execute("SELECT event_id FROM oplog_compacted")], ["old-1"])
+            # A date cutoff would also block old events this node never held.
+            self.assertIsNone(mesh.compaction_watermark(conn))
+        finally:
+            conn.close()
+
+    def _event_ids_response(self, db: Path, query: str) -> dict:
+        handler_cls = mesh._make_mesh_handler(
+            {"mesh_id": "m", "enabled": True},
+            mesh._PeerRegistry({"peers": []}),
+            "test",
+            db_path=db,
+        )
+        handler = handler_cls.__new__(handler_cls)
+        handler.path = query
+        sent = {}
+        handler._send_json = lambda obj, status=200, compress=None: sent.update(obj=obj, status=status)
+        handler._require_mesh_id = lambda presented: True
+        handler.do_GET()
+        return sent["obj"]
+
+    def test_event_ids_respects_since_watermark(self):
+        db = self.tmp / "ids.db"
+        conn = self._seed_oplog(db, [
+            ("purged-1", "2026-06-01T00:00:00+00:00"),
+            ("kept-1", "2026-06-26T00:00:00+00:00"),
+        ])
+        conn.close()
+        without = self._event_ids_response(db, "/mesh/event-ids?mesh_id=m&origin=nodeX")
+        self.assertEqual(sorted(without["ids"]), ["kept-1", "purged-1"])  # old peers unaffected
+        with_since = self._event_ids_response(
+            db, "/mesh/event-ids?mesh_id=m&origin=nodeX&since=2026-06-15T00:00:00%2B00:00")
+        self.assertEqual(with_since["ids"], ["kept-1"])  # purged events are never re-offered
+
+    def test_sync_with_peer_passes_local_watermark(self):
+        db_a = self.tmp / "a.db"
+        conn = self._seed_oplog(db_a, [])
+        try:
+            # record_compaction_watermark leaves the transaction to the caller
+            # (same contract as emit_event); commit so close() doesn't roll it back.
+            mesh.record_compaction_watermark(conn, "2026-06-15T00:00:00+00:00")
+            conn.commit()
+        finally:
+            conn.close()
+        requested = []
+
+        def fake_get_json(peer, path, timeout=5.0):
+            requested.append(path)
+            if "/mesh/hello" in path:
+                return {"ok": True, "schema_version": mesh.SCHEMA_VERSION}
+            if "/mesh/digest" in path:
+                return {"origins": {"nodeX": 2}}
+            return {"ids": []}
+
+        orig_db = mesh.DB_PATH
+        orig_get = mesh._get_json
+        mesh.DB_PATH = db_a
+        mesh._get_json = fake_get_json
+        try:
+            mesh.sync_with_peer({"mesh_id": "m", "node_id": "nodeA", "peers": []},
+                                "127.0.0.1:9999")
+        finally:
+            mesh._get_json = orig_get
+            mesh.DB_PATH = orig_db
+        ids_paths = [p for p in requested if "/mesh/event-ids" in p]
+        self.assertTrue(ids_paths)
+        self.assertIn("since=2026-06-15T00", ids_paths[0])
+
+
+class TestSyncAfterPurge(MeshTestBase):
+    """Deleting events on one node must neither stop newer events from
+    replicating nor hide history the node never received."""
+
+    MESH_ID = "m-abcd1234"
+
+    def _cfg(self, node: str, **extra) -> dict:
+        return {"enabled": True, "mesh_id": self.MESH_ID, "node_id": node,
+                "peers": [], "max_retries": 0, **extra}
+
+    def _node(self, node: str) -> tuple[Path, str]:
+        db = self.tmp / f"{node}.db"
+        conn = sqlite3.connect(db)
+        conn.executescript(BASE_SCHEMA)
+        mesh.ensure_schema(conn)
+        conn.close()
+        cfg = self._cfg(node)
+        server = mesh._ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            mesh._make_mesh_handler(cfg, mesh._PeerRegistry(cfg), "test", db),
+        )
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return db, f"127.0.0.1:{server.server_address[1]}"
+
+    def _turn(self, db: Path, node: str, session: str, days_ago: float) -> None:
+        at = (datetime.now(timezone.utc) - timedelta(days=days_ago)).isoformat()
+        payload = mesh.turn_payload({
+            "session_id": session, "turn_id": "turn-1", "recorded_at": at,
+            "stop_reason": "end_turn", "input_tokens": 1, "output_tokens": 1,
+            "cache_read_tokens": 0, "cache_creation_tokens": 0,
+            "cwd": "/tmp", "git_branch": "main", "model_key": "claude-opus-4-8",
+        })
+        with mesh._db(db) as conn:
+            event_id = mesh.emit_event(conn, node, "turn", payload)
+            conn.execute("UPDATE oplog SET created_at = ? WHERE event_id = ?", (at, event_id))
+            mesh._project_turn(conn, payload)
+
+    def _pull(self, db: Path, node: str, peer: str) -> int:
+        mesh.DB_PATH = db
+        return mesh.sync_with_peer(self._cfg(node), peer)
+
+    def test_new_turns_replicate_after_the_origin_purged_old_ones(self):
+        db_a, peer_a = self._node("nodeA")
+        db_b, _ = self._node("nodeB")
+        for i in range(5):
+            self._turn(db_a, "nodeA", f"old-{i}", days_ago=40)
+        self.assertEqual(self._pull(db_b, "nodeB", peer_a), 5)
+        with mesh._db(db_a) as conn:
+            hook.purge_old_records(conn, 30)
+        self._turn(db_a, "nodeA", "after-purge", days_ago=0)
+        self._pull(db_b, "nodeB", peer_a)
+        self.assertIn("after-purge", turn_sessions(db_b))
+        # Retention on A deletes nothing on B.
+        self.assertEqual(len(turn_sessions(db_b)), 6)
+
+    def test_equal_counts_with_different_events_still_sync(self):
+        # One event purged per event added keeps the count constant.
+        db_a, peer_a = self._node("nodeA")
+        db_b, _ = self._node("nodeB")
+        self._turn(db_a, "nodeA", "old", days_ago=40)
+        self._pull(db_b, "nodeB", peer_a)
+        with mesh._db(db_a) as conn:
+            hook.purge_old_records(conn, 30)
+        self._turn(db_a, "nodeA", "replacement", days_ago=0)
+        self._pull(db_b, "nodeB", peer_a)
+        self.assertIn("replacement", turn_sessions(db_b))
+
+    def test_compact_does_not_hide_history_never_received(self):
+        db_c, _ = self._node("nodeC")
+        db_d, peer_d = self._node("nodeD")
+        self._turn(db_c, "nodeC", "c-old", days_ago=9)
+        self._turn(db_c, "nodeC", "c-new", days_ago=0)
+        self._turn(db_d, "nodeD", "offline-9-days", days_ago=9)
+        result = mesh.compact_oplog(
+            self._cfg("nodeC", retention_days=7, retention_keep_per_origin=0), db_path=db_c)
+        self.assertEqual(result["deleted"], 1)
+        self._pull(db_c, "nodeC", peer_d)
+        self.assertIn("offline-9-days", turn_sessions(db_c))
+
+    def test_compacted_events_are_not_pulled_back(self):
+        db_a, peer_a = self._node("nodeA")
+        db_b, _ = self._node("nodeB")
+        self._turn(db_a, "nodeA", "old", days_ago=9)
+        self._turn(db_a, "nodeA", "new", days_ago=0)
+        self._pull(db_b, "nodeB", peer_a)
+        mesh.compact_oplog(
+            self._cfg("nodeB", retention_days=7, retention_keep_per_origin=0), db_path=db_b)
+        self.assertEqual(self._pull(db_b, "nodeB", peer_a), 0)
+        self.assertEqual(event_count(db_b), 1)
+        self.assertEqual(turn_sessions(db_b), {"old", "new"})  # usage is untouched
+
+    def test_purged_history_stays_purged_even_from_a_peer_ignoring_since(self):
+        db_a, peer_a = self._node("nodeA")
+        db_b, _ = self._node("nodeB")
+        self._turn(db_a, "nodeA", "old", days_ago=40)
+        self._turn(db_a, "nodeA", "new", days_ago=0)
+        self._pull(db_b, "nodeB", peer_a)
+        with mesh._db(db_b) as conn:
+            hook.purge_old_records(conn, 30)
+        orig = mesh._get_json
+        self.addCleanup(setattr, mesh, "_get_json", orig)
+        # Releases up to 0.0.5 do not know the `since` parameter.
+        mesh._get_json = lambda peer, path, timeout=5.0: orig(
+            peer, path.replace("&since=", "&ignored="), timeout)
+        self._pull(db_b, "nodeB", peer_a)
+        self.assertEqual(turn_sessions(db_b), {"new"})
+
+    def test_settled_peers_do_not_refetch_event_ids_every_round(self):
+        db_a, peer_a = self._node("nodeA")
+        db_b, _ = self._node("nodeB")
+        for i in range(3):
+            self._turn(db_a, "nodeA", f"old-{i}", days_ago=40)
+        self._turn(db_a, "nodeA", "new", days_ago=0)
+        self._pull(db_b, "nodeB", peer_a)
+        with mesh._db(db_a) as conn:
+            hook.purge_old_records(conn, 30)  # the two sets now differ for good
+        self._pull(db_b, "nodeB", peer_a)
+        paths = []
+        orig = mesh._get_json
+        self.addCleanup(setattr, mesh, "_get_json", orig)
+
+        def recording(peer, path, timeout=5.0):
+            paths.append(path)
+            return orig(peer, path, timeout)
+
+        mesh._get_json = recording
+        self._pull(db_b, "nodeB", peer_a)
+        self.assertTrue(paths)
+        self.assertEqual([p for p in paths if "/mesh/event-ids" in p], [])
 
 
 class TestTwoNodeConvergence(MeshTestBase):
@@ -427,7 +811,7 @@ class TestTwoNodeConvergence(MeshTestBase):
                             input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                             cwd, git_branch, model, model_id)
                         VALUES (?, ?, ?, 'end_turn', 200, 100, 10, 5, '/tmp', 'main', ?, ?)""",
-                    (session_id, turn_id, f"2026-06-26T10:30:00+00:00", "claude-opus-4-8", model_id),
+                    (session_id, turn_id, "2026-06-26T10:30:00+00:00", "claude-opus-4-8", model_id),
                 )
                 turn_pk = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
                 tool_call_id = conn.execute(
@@ -436,7 +820,7 @@ class TestTwoNodeConvergence(MeshTestBase):
                             tool_name, tool_input, exit_code, error)
                         VALUES (?, ?, ?, ?, ?, 'Bash', '{}', 0, NULL)""",
                     (f"{node_id}-tc-{session_id}", turn_pk, session_id, turn_id,
-                     f"2026-06-26T10:30:00+00:00"),
+                     "2026-06-26T10:30:00+00:00"),
                 ).lastrowid
                 conn.commit()
                 turn_row = conn.execute(
@@ -743,10 +1127,29 @@ class TestSubnetDiscovery(MeshTestBase):
         self.assertFalse(anonymous["mesh_id_match"])
         self.assertNotIn("mesh_id", anonymous)
 
+        # Without a mesh id to compare, discovery only reports that a
+        # drachometer node lives here.
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/mesh/discover", timeout=0.5) as resp:
             discovered = json.loads(resp.read().decode("utf-8"))
         self.assertTrue(discovered["ok"])
-        self.assertEqual(discovered["mesh_id"], "home-cccc3333")
+        self.assertFalse(discovered["mesh_id_match"])
+        self.assertNotIn("mesh_id", discovered)
+        self.assertNotIn("node_id", discovered)
+
+        # A caller who already knows the mesh id gets a yes/no match answer.
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}{mesh._mesh_path('/mesh/discover', 'home-cccc3333')}",
+            timeout=0.5,
+        ) as resp:
+            matched = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(matched["mesh_id_match"])
+        self.assertNotIn("mesh_id", matched)
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}{mesh._mesh_path('/mesh/discover', 'wrong-ffffffff')}",
+            timeout=0.5,
+        ) as resp:
+            mismatched = json.loads(resp.read().decode("utf-8"))
+        self.assertFalse(mismatched["mesh_id_match"])
 
         hello = mesh.probe_node("127.0.0.1", port, mesh_id="home-cccc3333")
         self.assertIsNotNone(hello)
@@ -763,8 +1166,11 @@ class TestSubnetDiscovery(MeshTestBase):
         result = mesh.discover_meshes(port=port, subnets=["127.0.0.0/30"])
         ids = {m["mesh_id"] for m in result["meshes"]}
         self.assertIn("home-cccc3333", ids)
+        self.assertEqual(result["unmatched_nodes"], [])
 
-    def test_discover_meshes_finds_other_mesh_than_current(self):
+    def test_discover_scans_report_other_nodes_without_mesh_ids(self):
+        # Nodes from a different mesh show up as reachable drachometer nodes
+        # and are listed by address only.
         db_a = self.tmp / "a.db"
         seed_db(db_a, "nodeA", ["a1"])
         port, listen_socket = self._reserve_port()
@@ -778,10 +1184,31 @@ class TestSubnetDiscovery(MeshTestBase):
         }))
 
         result = mesh.discover_meshes(port=port, subnets=["127.0.0.0/30"])
-        by_id = {m["mesh_id"]: m for m in result["meshes"]}
         self.assertEqual(result["current_mesh_id"], "home-cccc3333")
+        self.assertEqual(result["meshes"], [])  # no node answered for OUR mesh
+        self.assertEqual(len(result["unmatched_nodes"]), 1)
+        self.assertEqual(result["unmatched_nodes"][0]["advertise"], f"127.0.0.1:{port}")
+        self.assertNotIn("mesh_id", result["unmatched_nodes"][0])
+
+    def test_discover_matches_same_mesh_nodes_when_enabled(self):
+        db_a = self.tmp / "a.db"
+        seed_db(db_a, "nodeA", ["a1"])
+        port, listen_socket = self._reserve_port()
+        self._spawn_mesh_node(db_a, "nodeA", "lab-dddd4444", port, listen_socket=listen_socket)
+
+        mesh.CONFIG_PATH = self.tmp / "mesh.json"
+        mesh.save_config(mesh.normalize_config({
+            "enabled": True,
+            "mesh_id": "lab-dddd4444",
+            "node_id": "local-node",
+        }))
+
+        result = mesh.discover_meshes(port=port, subnets=["127.0.0.0/30"])
+        by_id = {m["mesh_id"]: m for m in result["meshes"]}
         self.assertIn("lab-dddd4444", by_id)
-        self.assertFalse(by_id["lab-dddd4444"]["is_current"])
+        self.assertTrue(by_id["lab-dddd4444"]["is_current"])
+        self.assertEqual(by_id["lab-dddd4444"]["node_count"], 1)
+        self.assertEqual(result["unmatched_nodes"], [])
 
     def test_discover_meshes_works_without_current_mesh(self):
         db_a = self.tmp / "a.db"
@@ -794,7 +1221,10 @@ class TestSubnetDiscovery(MeshTestBase):
             mesh.CONFIG_PATH.unlink()
         result = mesh.discover_meshes(port=port, subnets=["127.0.0.0/30"])
         self.assertIsNone(result["current_mesh_id"])
-        self.assertEqual({m["mesh_id"] for m in result["meshes"]}, {"lab-dddd4444"})
+        self.assertEqual(result["meshes"], [])
+        self.assertEqual(
+            [n["advertise"] for n in result["unmatched_nodes"]], [f"127.0.0.1:{port}"]
+        )
 
     def test_probe_node_rejects_non_mesh_port(self):
         port, _ = self._reserve_port()  # bound but not a mesh server
@@ -984,6 +1414,126 @@ class TestRuntimeControl(MeshTestBase):
         self.assertTrue(mesh.runtime_status()["running"])
         self.assertTrue(mesh.stop_mesh())
         self.assertIsNone(mesh.mesh_uptime_seconds())
+
+
+class TestSetListenHost(MeshTestBase):
+    """Changing the listen interface must keep the advertised address coherent:
+    advertise_host is what peers are told to reach us on (and half of the
+    dashboard share string)."""
+
+    # TEST-NET addresses can never be assigned to a real interface, so they
+    # simulate a stale advertise from a network this machine left.
+    STALE = "203.0.113.9"
+
+    def _config(self, advertise_host, listen_host="0.0.0.0"):
+        # enabled=False so set_listen_host does not spawn a live mesh server;
+        # the address bookkeeping under test happens before that anyway.
+        mesh.save_config(mesh.normalize_config({
+            "enabled": False,
+            "mesh_id": "selftest-abcd1234",
+            "node_id": "node-x",
+            "listen_host": listen_host,
+            "listen_port": 9974,
+            "advertise_host": advertise_host,
+            "advertise_port": 9974,
+            "peers": [],
+        }))
+
+    def _local_ip(self):
+        ips = [ip for ip, _ in mesh.list_local_interfaces() if ip != "127.0.0.1"]
+        if not ips:
+            self.skipTest("no non-loopback local interface detected")
+        return ips[0]
+
+    def test_binding_specific_interface_updates_advertise(self):
+        ip = self._local_ip()
+        self._config(self.STALE)
+        result = mesh.set_listen_host(ip)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["advertise_changed"])
+        self.assertEqual(result["advertise_host"], ip)
+        self.assertEqual(mesh.load_config()["advertise_host"], ip)
+
+    def test_binding_loopback_advertises_loopback(self):
+        self._config("192.168.1.10")
+        result = mesh.set_listen_host("127.0.0.1")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["advertise_host"], "127.0.0.1")
+        self.assertEqual(mesh.load_config()["advertise_host"], "127.0.0.1")
+
+    def test_all_interfaces_keeps_advertise_that_is_still_configured(self):
+        ip = self._local_ip()
+        self._config(ip)
+        result = mesh.set_listen_host("0.0.0.0")
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["advertise_changed"])
+        self.assertEqual(result["advertise_host"], ip)
+
+    def test_all_interfaces_replaces_stale_advertise_ip(self):
+        self._config(self.STALE)
+        self.addCleanup(setattr, mesh, "detect_lan_ip", mesh.detect_lan_ip)
+        mesh.detect_lan_ip = lambda: "192.0.2.77"
+        result = mesh.set_listen_host("0.0.0.0")
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["advertise_changed"])
+        self.assertEqual(result["advertise_host"], "192.0.2.77")
+
+    def test_hostname_advertise_survives_all_interfaces_binding(self):
+        # A hostname is a deliberate choice we cannot re-derive; on 0.0.0.0
+        # any of this machine's addresses can answer for it.
+        self._config("mybox.example.com")
+        result = mesh.set_listen_host("0.0.0.0")
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["advertise_changed"])
+        self.assertEqual(result["advertise_host"], "mybox.example.com")
+
+    def test_hostname_advertise_replaced_when_interface_cannot_answer(self):
+        # Bound to one interface, a hostname that does not resolve to it is
+        # unreachable; the interface IP takes over.
+        ip = self._local_ip()
+        self._config("mybox.example.com")
+        real_getaddrinfo = mesh.socket.getaddrinfo
+
+        def _no_resolution(*args, **kwargs):
+            return []
+
+        mesh.socket.getaddrinfo = _no_resolution
+        self.addCleanup(setattr, mesh.socket, "getaddrinfo", real_getaddrinfo)
+        result = mesh.set_listen_host(ip)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["advertise_changed"])
+        self.assertEqual(result["advertise_host"], ip)
+
+    def test_invalid_host_still_rejected_and_config_untouched(self):
+        self._config(self.STALE)
+        result = mesh.set_listen_host("203.0.113.99")
+        self.assertFalse(result["ok"])
+        cfg = mesh.load_config()
+        self.assertEqual(cfg["listen_host"], "0.0.0.0")
+        self.assertEqual(cfg["advertise_host"], self.STALE)
+
+
+class TestSelfTest(MeshTestBase):
+    """The mesh self-test simulation must pass inside the test suite too."""
+
+    def test_two_node_simulation_passes(self):
+        report = mesh.run_self_test()
+        failures = [c for c in report["checks"] if not c["ok"]]
+        self.assertTrue(report["checks"], "self-test produced no checks")
+        self.assertEqual(
+            failures, [],
+            "self-test check(s) failed: "
+            + "; ".join(f"{c['name']}: {c['detail']}" for c in failures),
+        )
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["passed"], report["total"])
+
+    def test_self_test_restores_module_globals(self):
+        before = (mesh.DB_PATH, mesh.LOG_PATH)
+        mesh.run_self_test()
+        self.assertEqual((mesh.DB_PATH, mesh.LOG_PATH), before)
+        # And it must not have created anything in the real ~/.claude dir.
+        self.assertFalse(mesh.DB_PATH.exists())
 
 
 if __name__ == "__main__":
