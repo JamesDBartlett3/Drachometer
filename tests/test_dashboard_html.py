@@ -89,7 +89,7 @@ console.log("ok");
 
 def js(name: str) -> str:
     """Source of one top-level function (or const) of the dashboard page."""
-    match = re.search(rf"      (?:function {name}\(.*?\n      \}}|const {name} = .*?;)\n",
+    match = re.search(rf"      (?:(?:async )?function {name}\(.*?\n      \}}|const {name} = .*?;)\n",
                       HTML_SOURCE, re.S)
     assert match, f"{name} not found in drachometer-dashboard.html"
     return match.group(0)
@@ -244,6 +244,63 @@ class MachinesAndToolsTest(unittest.TestCase):
         self.assertNotRegex(HTML_SOURCE, r"\$\{(s\.machine|t\.machine|m\.name)\}")
 
 
+class ThemeTest(unittest.TestCase):
+    """Loads themes from a stand-in that answers the way tweakcn.com does:
+    ".json" addresses exist for built-in themes only, and anything unknown
+    gets a 500."""
+
+    COMMUNITY = "cmoj88c0h000404ld36zu87j8"
+
+    def _load(self, *links: str) -> list:
+        return run_js(self, f"""
+            let applied, asked;
+            const document = {{ documentElement: {{ style: {{ setProperty: (k, v) => (applied[k] = v) }} }} }};
+            const fetch = async (url) => {{
+              asked.push(url);
+              const ok = ["{self.COMMUNITY}", "claude", "claude.json"]
+                .includes(url.replace("https://tweakcn.com/r/themes/", ""));
+              return {{ ok, status: ok ? 200 : 500, json: async () => ({{
+                name: "Wild Party ",
+                cssVars: {{ light: {{ primary: "white" }}, dark: {{ primary: "oklch(0.6 0.2 321)" }} }} }}) }};
+            }};
+            let customThemeActive = false, themeLoadedFor = null, themeLoadedName = null;
+            {js("THEME_VAR_MAP")}{js("parseTweakcnInput")}{js("loadTweakcnTheme")}
+            (async () => {{
+              const results = [];
+              for (const link of {json.dumps(links)}) {{
+                [applied, asked, customThemeActive] = [{{}}, [], false];
+                const r = await loadTweakcnTheme(link).then((name) => ({{ name }}), (e) => ({{ error: e.message }}));
+                results.push({{ link, ...r, applied, asked, customThemeActive }});
+              }}
+              console.log(JSON.stringify(results));
+            }})();""")
+
+    def test_every_kind_of_theme_link_loads(self):
+        for result in self._load(
+                f"https://tweakcn.com/themes/{self.COMMUNITY}",
+                f"https://tweakcn.com/editor/theme/{self.COMMUNITY}",
+                f"https://tweakcn.com/r/themes/{self.COMMUNITY}",
+                f"  {self.COMMUNITY} ",
+                "https://tweakcn.com/editor/theme?theme=claude",
+                "https://tweakcn.com/editor/theme?tab=colors&theme=claude#top",
+                "https://tweakcn.com/r/themes/claude.json",
+                "claude"):
+            with self.subTest(result["link"]):
+                self.assertEqual(result.get("name"), "Wild Party", result)
+                self.assertEqual(result["applied"], {"--accent": "oklch(0.6 0.2 321)"})
+
+    def test_unknown_theme_is_explained_and_changes_nothing(self):
+        [result] = self._load("https://tweakcn.com/themes/no-such-theme")
+        self.assertIn('could not load the theme "no-such-theme" (HTTP 500)', result["error"])
+        self.assertEqual((result["applied"], result["customThemeActive"]), ({}, False))
+
+    def test_other_links_are_not_requested(self):
+        for result in self._load("", "https://example.com/themes/claude", "https://tweakcn.com/editor/theme"):
+            with self.subTest(result["link"]):
+                self.assertIn("doesn't look like a tweakcn theme link", result["error"])
+                self.assertEqual(result["asked"], [])
+
+
 class FolderRowsTest(unittest.TestCase):
     """Runs the page's folder tree under node."""
 
@@ -329,6 +386,7 @@ globalThis.fetch = async (url, options) => {{
   console.log(JSON.stringify({{
     requests, folders: [...repoKeysByFolder(cwds.map((cwd) => ({{ cwd, git_branch: {json.dumps(branch)} }})))].sort(),
     branches: rows.map((r) => r.branchList.map((b) => [b.name, b.turns])), rows: rows.map((r) => [r.key, r.name, r.turns]).sort(),
+    owners: groupByOwner(rows).map((o) => [o.key, o.name, o.turns, o._cost, o.repos.map((r) => r.name)]),
   }}));
 }})();
 """
@@ -385,7 +443,7 @@ globalThis.fetch = async (url, options) => {{
             later={"/new": ["/new", None], "/no-origin": ["/no-origin", "host/me/named"]})
         self.assertEqual(result["requests"], [4, 3])
         self.assertEqual(sorted(name for _, name, _ in result["rows"]),
-                         ["me/done", "me/named", "new", "unmounted"])
+                         ["done", "named", "new", "unmounted"])
 
     def test_more_directories_than_one_request_allows(self):
         answers = {f"/r/{i:03}": [f"/r/{i:03}", None] for i in range(620)}
@@ -394,14 +452,34 @@ globalThis.fetch = async (url, options) => {{
         self.assertEqual(len(result["rows"]), 620)
 
     def test_same_named_repos_in_different_projects_stay_separate(self):
-        rows = self._rows({
+        result = self._rows({
             "/a/app": ["/a/app", "dev.azure.com/org/projA/app"],
             "/a/clone": ["/a/clone", "dev.azure.com/org/projA/app"],
             "/b/app": ["/b/app", "dev.azure.com/org/projB/app"],
-        }, by_name=True)["rows"]
-        self.assertEqual(rows, [
-            ["dev.azure.com/org/projA/app", "org/projA/app", 2],
-            ["dev.azure.com/org/projB/app", "org/projB/app", 1],
+        }, by_name=True)
+        self.assertEqual(result["rows"], [
+            ["dev.azure.com/org/projA/app", "app", 2],
+            ["dev.azure.com/org/projB/app", "app", 1],
+        ])
+        self.assertEqual(result["owners"], [
+            ["dev.azure.com/org/projA", "org/projA", 2, 2, ["app"]],
+            ["dev.azure.com/org/projB", "org/projB", 1, 1, ["app"]],
+        ])
+
+    def test_repositories_are_grouped_under_their_owner(self):
+        self.assertEqual(self._rows({
+            "/a": ["/a", "github.com/me/one"],
+            "/a/src": ["/a", "github.com/me/one"],
+            "/b": ["/b", "github.com/me/two"],
+            "/c": ["/c", "git.local/me/three"],  # same name on another server
+            "/d": ["/d", "git.local/bare"],
+            "/e": ["/e", None],
+            "/gone": None,
+        }, by_name=True)["owners"], [
+            ["github.com/me", "me", 3, 3, ["one", "two"]],
+            ["git.local/me", "me", 1, 1, ["three"]],
+            ["git.local", "git.local", 1, 1, ["bare"]],
+            ["", "(unknown owner)", 2, 2, ["e", "gone"]],
         ])
 
 

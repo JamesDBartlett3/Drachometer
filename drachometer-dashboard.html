@@ -1540,8 +1540,12 @@
       let activeTableTab = "repos";
       // Expansion state per visual. Folders starts as null and is seeded with
       // the root-level items (expanded by one level) the first time it renders.
-      // Repositories start collapsed, folders start open.
-      const expandState = { repos: new Set(), collapsedFolders: new Set() };
+      // Repositories start collapsed, their owners and folders start open.
+      const expandState = {
+        repos: new Set(),
+        collapsedOwners: new Set(),
+        collapsedFolders: new Set(),
+      };
 
       // Columns whose raw values are numeric (sort by number, not string)
       const NUMERIC_KEYS = new Set([
@@ -1695,7 +1699,7 @@
       const REPO_ROOTS_RETRY_MS = 5 * 60 * 1000;
       const REPO_ROOTS_BATCH = 500; // the server's per-request limit
       let allCwdSet = new Set(); // every cwd in the DB, not just the date filter
-      let repoGroupByName = false; // preference: group repos by full name, not path
+      let repoGroupByName = false; // preference: identify repos by origin, under their owner
 
       function longestObservedAncestor(cwd) {
         let best = "";
@@ -1779,14 +1783,12 @@
           const full = repoGroupByName ? repoNames[anchor] : null;
           // Group by the origin's full name when the preference asks for it
           // and git reported one; repos without a resolvable origin keep
-          // grouping by their local root path. The host is part of the key
-          // but not of the label (the row's tooltip shows it).
+          // grouping by their local root path.
           const repoKey = full || repoRoots[anchor] || anchor;
           const g = (byRepo[repoKey] ||= {
             key: repoKey,
-            name: full
-              ? full.slice(full.indexOf("/") + 1)
-              : repoKey.split("/").filter(Boolean).pop(),
+            name: repoKey.split("/").filter(Boolean).pop(),
+            owner: full ? full.slice(0, full.lastIndexOf("/")) : "", // with the host
             branches: Object.create(null),
             folders: new Set(), // where it is on disk; clones can share a name
             ...blankAgg(),
@@ -1802,6 +1804,23 @@
           ...g,
           branchList: Object.values(g.branches).sort((a, b) => b._cost - a._cost),
         }));
+      }
+
+      // The host is part of the key but not of the label (the row's tooltip
+      // shows it).
+      function groupByOwner(repos) {
+        const owners = new Map();
+        repos.forEach((repo) => {
+          const key = repo.owner;
+          if (!owners.has(key)) {
+            const name = key ? key.slice(key.indexOf("/") + 1) : "(unknown owner)";
+            owners.set(key, { key, name, repos: [], ...blankAgg() });
+          }
+          const owner = owners.get(key);
+          owner.repos.push(repo);
+          Object.keys(blankAgg()).forEach((k) => (owner[k] += repo[k]));
+        });
+        return [...owners.values()];
       }
 
       // Folder path -> key of its row in the Repositories view.
@@ -1821,8 +1840,8 @@
       // Redrawing removes the focused button, so focus its replacement.
       function redrawTreeTable(html) {
         const box = tableContainer();
-        const rows = "tr[data-repo-key], tr[data-folder-key]";
-        const keyOf = (row) => row.dataset.repoKey ?? row.dataset.folderKey;
+        const rows = "tr[data-owner-key], tr[data-repo-key], tr[data-folder-key]";
+        const keyOf = (row) => JSON.stringify(row.dataset);
         const control = document.activeElement;
         const row = control?.closest(rows);
         const focused = row && box.contains(row) ? keyOf(row) : null;
@@ -1836,27 +1855,40 @@
 
       function renderRepoTable() {
         const cols = matrixColumns();
-        const sorted = applySorts(computeRepoRows(lastAllTurns), sortState.repos);
-        const rows = sorted
-          .map((repo) => {
-            const open = expandState.repos.has(repo.key);
-            let html = `<tr class="row-toggle" data-repo-key="${esc(repo.key)}" title="${esc(repo.key)}">
-      <td class="mono">${treeToggle(repo.name, repo.branchList.length > 0, open)}${esc(repo.name)}</td>
+        const repoRows = (repos, indent) =>
+          applySorts(repos, sortState.repos)
+            .map((repo) => {
+              const open = expandState.repos.has(repo.key);
+              let html = `<tr class="row-toggle" data-repo-key="${esc(repo.key)}" title="${esc(repo.key)}">
+      <td class="mono" style="padding-left:${10 + indent}px">${treeToggle(repo.name, repo.branchList.length > 0, open)}${esc(repo.name)}</td>
       ${usageCells(repo)}
     </tr>`;
-            if (open) {
-              html += repo.branchList
-                .map(
-                  (b) => `<tr class="branch-row">
-      <td class="mono" style="padding-left:30px">${esc(b.name)}</td>
+              if (open) {
+                html += repo.branchList
+                  .map(
+                    (b) => `<tr class="branch-row">
+      <td class="mono" style="padding-left:${30 + indent}px">${esc(b.name)}</td>
       ${usageCells(b)}
     </tr>`,
-                )
-                .join("");
-            }
-            return html;
-          })
-          .join("");
+                  )
+                  .join("");
+              }
+              return html;
+            })
+            .join("");
+        const ownerRows = (owners) =>
+          applySorts(owners, sortState.repos)
+            .map((owner) => {
+              const open = !expandState.collapsedOwners.has(owner.key);
+              const title = owner.key || "Repositories whose origin remote is missing or not known here";
+              return `<tr class="row-toggle" data-owner-key="${esc(owner.key)}" title="${esc(title)}">
+      <td class="mono">${treeToggle(owner.name, true, open)}${esc(owner.name)}</td>
+      ${usageCells(owner)}
+    </tr>${open ? repoRows(owner.repos, 16) : ""}`;
+            })
+            .join("");
+        const repos = computeRepoRows(lastAllTurns);
+        const rows = repoGroupByName ? ownerRows(groupByOwner(repos)) : repoRows(repos, 0);
         redrawTreeTable(`<table>
     ${tableHeaderRow(cols, sortState.repos)}
     ${rows || '<tr><td colspan="7" style="color:var(--muted)">No turns in the selected date range.</td></tr>'}
@@ -2830,12 +2862,13 @@
       // Switches to the Repositories view and shows the branches of the
       // repository in this folder.
       function openRepo(folder) {
-        const key = repoKeysByFolder(lastAllTurns).get(folder);
-        if (key === undefined) return;
-        expandState.repos.add(key);
+        const repo = computeRepoRows(lastAllTurns).find((r) => r.folders.has(folder));
+        if (!repo) return;
+        expandState.collapsedOwners.delete(repo.owner);
+        expandState.repos.add(repo.key);
         showTableTab("repos");
         const row = [...tableContainer().querySelectorAll("tr[data-repo-key]")].find(
-          (r) => r.dataset.repoKey === key,
+          (r) => r.dataset.repoKey === repo.key,
         );
         let last = row;
         while (last.nextElementSibling?.matches(".branch-row")) last = last.nextElementSibling;
@@ -2859,11 +2892,16 @@
           handleHeaderClick(e, activeTableTab, null, renderers[activeTableTab]);
           return;
         }
+        const toggle = (set, key) => set.delete(key) || set.add(key);
+        const ownerRow = e.target.closest("tr[data-owner-key]");
+        if (ownerRow) {
+          toggle(expandState.collapsedOwners, ownerRow.dataset.ownerKey);
+          renderRepoTable();
+          return;
+        }
         const repoRow = e.target.closest("tr[data-repo-key]");
         if (repoRow) {
-          const key = repoRow.dataset.repoKey;
-          if (expandState.repos.has(key)) expandState.repos.delete(key);
-          else expandState.repos.add(key);
+          toggle(expandState.repos, repoRow.dataset.repoKey);
           renderRepoTable();
           return;
         }
@@ -2873,9 +2911,7 @@
         }
         const folderRow = e.target.closest("tr.row-toggle[data-folder-key]");
         if (folderRow) {
-          const key = folderRow.dataset.folderKey;
-          const collapsed = expandState.collapsedFolders;
-          if (!collapsed.delete(key)) collapsed.add(key);
+          toggle(expandState.collapsedFolders, folderRow.dataset.folderKey);
           renderFolderTable();
         }
       });
@@ -3587,7 +3623,7 @@
         const raw = (text || "").trim();
         if (!raw) return null;
         const match = raw.match(
-          /tweakcn\.com\/(?:r\/themes|editor\/theme|themes)\/([A-Za-z0-9][A-Za-z0-9-]*)/,
+          /tweakcn\.com\/(?:(?:r\/themes|editor\/theme|themes)\/|editor\/theme\?(?:\S*&)?theme=)([A-Za-z0-9][A-Za-z0-9-]*)/,
         );
         if (match) return match[1];
         // A bare theme slug (e.g. "neo-brutalism") also works.
@@ -3603,10 +3639,15 @@
         const slug = parseTweakcnInput(input);
         if (!slug) throw new Error("That doesn't look like a tweakcn theme link or slug.");
         if (themeLoadedFor === slug && customThemeActive) return themeLoadedName;
-        const resp = await fetch(`https://tweakcn.com/r/themes/${encodeURIComponent(slug)}.json`, {
+        // Without ".json": tweakcn has such files for its built-in themes only.
+        const resp = await fetch(`https://tweakcn.com/r/themes/${encodeURIComponent(slug)}`, {
           cache: "no-store",
         });
-        if (!resp.ok) throw new Error(`tweakcn returned HTTP ${resp.status} for "${slug}".`);
+        // tweakcn answers 500, not 404, when there is no such theme.
+        if (!resp.ok)
+          throw new Error(
+            `tweakcn could not load the theme "${slug}" (HTTP ${resp.status}). Check that the link is right.`,
+          );
         const data = await resp.json();
         const vars = data && data.cssVars && (data.cssVars.dark || data.cssVars.light);
         if (!vars) throw new Error(`Theme "${slug}" has no CSS variables to apply.`);
@@ -3616,7 +3657,7 @@
         });
         customThemeActive = true;
         themeLoadedFor = slug;
-        themeLoadedName = data.name || slug;
+        themeLoadedName = String(data.name || slug).trim();
         return themeLoadedName;
       }
 
@@ -3690,7 +3731,7 @@
           </div>
           <div class="mesh-row">
             <input class="mesh-input" id="theme-url-input" style="flex:1;min-width:260px"
-              placeholder="Paste a tweakcn theme link (or theme slug)" value="${esc(savedUrl)}" />
+              placeholder="Paste a tweakcn theme link (or theme slug)" value="${esc(prefsUI.themeInput ?? savedUrl)}" />
             <button class="mesh-btn" id="theme-apply-btn">Apply</button>
             ${savedUrl ? '<button class="mesh-btn secondary" id="theme-clear-btn">Clear</button>' : ""}
           </div>
@@ -3715,10 +3756,10 @@
           <div class="mesh-row" style="align-items:center">
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
               <input type="checkbox" id="pref-repo-by-name" ${repoGroupByName ? "checked" : ""} />
-              Group repositories by full name (owner/repo)
+              Group repositories by owner
             </label>
           </div>
-          <p class="mesh-msg info">By default the Repositories tab groups turns by each repository's directory on disk. With this on, groups come from the repo's origin remote instead (e.g. <span class="mono">acme/widgets</span>), so two clones of the same repository merge into one row. Repositories without an origin remote keep grouping by path. Directories that are not inside a git repository are not listed; folders this machine cannot check, such as deleted ones or those on another mesh machine, are listed by path.</p>
+          <p class="mesh-msg info">By default the Repositories tab has one row for each repository's directory on disk. With this on, repositories are listed under their owner (e.g. <span class="mono">acme</span> for <span class="mono">acme/widgets</span>), taken from the origin remote, and clones of the same repository merge into one row. Repositories without an origin remote are listed under "(unknown owner)". Directories that are not inside a git repository are not listed; folders this machine cannot check, such as deleted ones or those on another mesh machine, are listed by path.</p>
         </div>`;
         syncThemeModeButtons();
 
@@ -3737,11 +3778,13 @@
           const raw = input.value.trim();
           const applyBtn = document.getElementById("theme-apply-btn");
           applyBtn.disabled = true;
+          prefsUI.themeInput = raw; // stays in the box if it cannot be loaded
           prefsUI.themeStatus = { type: "info", text: "Loading theme…" };
           renderPreferencesBody();
           try {
             const name = await loadTweakcnTheme(raw);
             localStorage.setItem(THEME_URL_KEY, raw);
+            prefsUI.themeInput = null;
             setThemeMode("dark");
             prefsUI.themeStatus = { type: "info", text: `Applied theme: ${name}. The Dark/Light toggle is disabled while a theme is active.` };
             repaintAfterThemeChange();
@@ -3755,6 +3798,7 @@
         if (clearBtn)
           clearBtn.addEventListener("click", () => {
             localStorage.removeItem(THEME_URL_KEY);
+            prefsUI.themeInput = null;
             clearCustomTheme();
             setThemeMode(localStorage.getItem(THEME_MODE_KEY) || "dark");
             prefsUI.themeStatus = { type: "info", text: "Theme cleared — back to the Dark/Light toggle." };
@@ -3805,8 +3849,8 @@
               prefsUI.message = {
                 type: "info",
                 text: value
-                  ? "Repositories are now grouped by full name (owner/repo)."
-                  : "Repositories are now grouped by directory path.",
+                  ? "Repositories are now grouped by owner."
+                  : "Repositories are now listed by directory.",
               };
             }
           } catch (err) {
