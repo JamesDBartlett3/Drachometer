@@ -8,7 +8,9 @@ Run with:  python -m unittest discover -s tests
 
 import importlib.util
 import json
+import os
 import sqlite3
+import stat
 import sys
 import tempfile
 import unittest
@@ -302,6 +304,34 @@ class PurgeOldRecordsTest(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 1)
         finally:
             conn.close()
+
+
+class SettingsBackupTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.settings = Path(self._tmp.name) / "settings.json"
+        self.backup = Path(self._tmp.name) / "settings.json.bak"
+
+    def test_backup_is_an_exact_copy(self):
+        raw = b'\xef\xbb\xbf{"a":\r\n 1}'
+        self.settings.write_bytes(raw)
+        common.write_json_atomic(self.settings, {"a": 2})
+        self.assertEqual(self.backup.read_bytes(), raw)
+        self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")), {"a": 2})
+        self.assertEqual(sorted(p.name for p in self.settings.parent.iterdir()),
+                         ["settings.json", "settings.json.bak"])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file modes")
+    def test_backup_is_no_more_readable_than_the_original(self):
+        # settings.json can hold API keys under `env`.
+        self.addCleanup(os.umask, os.umask(0o022))
+        self.settings.write_text('{"env": {"KEY": "secret"}}', encoding="utf-8")
+        self.settings.chmod(0o600)
+        self.backup.write_text("{}", encoding="utf-8")  # left by an older version
+        self.backup.chmod(0o644)
+        common.write_json_atomic(self.settings, {})
+        self.assertEqual(stat.S_IMODE(self.backup.stat().st_mode), 0o600)
 
 
 class IncrementalTurnCountTest(unittest.TestCase):

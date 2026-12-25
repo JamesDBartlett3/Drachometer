@@ -19,6 +19,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import tempfile
 from pathlib import Path
 
@@ -242,6 +243,28 @@ def ensure_base_schema(conn: sqlite3.Connection, backfill_model_ids: bool = True
     conn.commit()
 
 
+def _write_backup(path: Path) -> None:
+    """Copy ``path`` to ``<name>.bak``, never more readable than the original.
+
+    settings.json can hold API keys, so the copy starts out owner-only
+    (mkstemp) and then takes the original's mode.
+    """
+    previous = path.read_bytes()
+    mode = stat.S_IMODE(path.stat().st_mode)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".bak.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(previous)
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, str(path) + ".bak")
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def write_json_atomic(path: Path, payload) -> None:
     """Atomically (re)write a JSON config file, snapshotting the old version.
 
@@ -266,8 +289,7 @@ def write_json_atomic(path: Path, payload) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         try:
-            previous = path.read_text(encoding="utf-8")
-            Path(str(path) + ".bak").write_text(previous, encoding="utf-8")
+            _write_backup(path)
         except OSError:
             pass  # snapshot is best-effort recovery aid, not the fix itself
         os.replace(tmp_name, path)

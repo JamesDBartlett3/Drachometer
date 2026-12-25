@@ -60,10 +60,26 @@ _repo_root_cache: dict[str, str | None] = {}
 _repo_root_lock = threading.Lock()
 
 
+# UNC hosts that are this machine (WSL file systems), not the network.
+_LOCAL_UNC_HOSTS = {"wsl.localhost", "wsl$"}
+
+
+def _is_network_path(path: str) -> bool:
+    """True for UNC paths. cwds can come from mesh peers or an imported
+    database, and merely opening ``\\\\host\\share`` makes Windows connect to
+    that host and may offer it the user's credentials."""
+    normalized = path.replace("\\", "/")
+    if not normalized.startswith("//"):
+        return False
+    return normalized[2:].split("/", 1)[0].lower() not in _LOCAL_UNC_HOSTS
+
+
 def _resolve_repo_root(cwd: str) -> str | None:
     """Return the git repository containing ``cwd``, or None if it is not
     inside one (including nonexistent paths, e.g. directories on other mesh
     nodes -- the dashboard falls back to its own grouping for those)."""
+    if _is_network_path(cwd):
+        return None
     try:
         proc = subprocess.run(
             ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
@@ -139,6 +155,8 @@ def _resolve_repo_name(root: str) -> str | None:
     """The repository's full name (e.g. ``owner/name``) from its origin
     remote, or None when the repo has no origin or its URL does not name a
     hosted repository."""
+    if _is_network_path(root):
+        return None
     try:
         proc = subprocess.run(
             ["git", "-C", root, "remote", "get-url", "origin"],
