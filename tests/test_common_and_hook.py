@@ -342,15 +342,16 @@ class SettingsBackupTest(unittest.TestCase):
             return " ".join(shown.stdout.replace(str(path), "").split("\n\n")[0].split())
 
         self.settings.write_text("{}", encoding="utf-8")
-        inherited = access(self.settings)
+        default = access(self.settings)
         me = subprocess.run(["whoami"], capture_output=True, text=True, check=True).stdout.strip()
-        subprocess.run(["icacls", str(self.settings), "/inheritance:r", "/grant:r", f"{me}:F"],
-                       capture_output=True, check=True)
-        restricted = access(self.settings)
-        self.assertNotEqual(restricted, inherited)
+        # S-1-5-7 (anonymous logon) is an entry that no new file has by itself.
+        subprocess.run(["icacls", str(self.settings), "/inheritance:r", "/grant:r", f"{me}:F",
+                        "/grant", "*S-1-5-7:R"], capture_output=True, check=True)
+        chosen = access(self.settings)
+        self.assertNotEqual(chosen, default)
         common.write_json_atomic(self.settings, {"a": 1})
-        self.assertEqual(access(self.settings), restricted)
-        self.assertEqual(access(self.backup), restricted)
+        self.assertEqual(access(self.settings), chosen)
+        self.assertEqual(access(self.backup), chosen)
 
     def test_symlink_is_followed_not_replaced(self):
         # Dotfile managers keep the real file elsewhere.
