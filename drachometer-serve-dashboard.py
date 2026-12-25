@@ -67,6 +67,7 @@ _repo_root_lock = threading.Lock()
 # a repository". The dashboard hides the latter, so mixing them up loses usage.
 UNRESOLVED = object()
 
+RETENTION_DAYS_MAX = 36500  # a century; far larger values overflow the date
 REPO_ROOTS_MAX = 500  # per request; REPO_ROOTS_BATCH in the dashboard matches
 
 
@@ -155,6 +156,9 @@ def _azure_devops_segments(host: str, segments: list[str]) -> list[str]:
     return segments
 
 
+_DEFAULT_GIT_PORTS = {"https": 443, "http": 80, "ssh": 22, "git": 9418}
+
+
 def _repo_full_name_from_url(url: str | None) -> str | None:
     """Extract ``host/owner/name`` from a git remote URL (https, ssh, or the
     scp-like ``git@host:owner/name.git`` form). Returns None for anything that
@@ -170,11 +174,15 @@ def _repo_full_name_from_url(url: str | None) -> str | None:
     elif "://" in url:
         try:
             parsed = urlparse(url)
+            port = parsed.port
         except ValueError:
             return None
         if parsed.scheme == "file":  # a local mirror, not a hosted repo
             return None
         host, path = parsed.hostname or "", parsed.path
+        # Another port on the same host can be another git server.
+        if host and port and port != _DEFAULT_GIT_PORTS.get(parsed.scheme):
+            host = f"{host}:{port}"
     else:
         return None
     host = host.lower()
@@ -355,6 +363,8 @@ class Handler(SimpleHTTPRequestHandler):
                     return {"ok": False, "error": "retention must be a non-negative number of days"}
                 if days < 0:
                     return {"ok": False, "error": "retention must be a non-negative number of days"}
+                if days > RETENTION_DAYS_MAX:
+                    return {"ok": False, "error": f"retention can be at most {RETENTION_DAYS_MAX} days"}
                 if days == 0:
                     # 0 means "keep everything" (a 0-day cutoff would purge all
                     # records), so store it the same as cleared.

@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from contextlib import closing
 from pathlib import Path
 
 # Shared pricing/model-inference/schema helpers (next to this script in the
@@ -249,7 +250,7 @@ def migrate_settings_for_server_changes() -> bool:
     if not SETTINGS_PATH.exists():
         return False
     try:
-        settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError, ValueError):
         return False
     hooks = settings.get("hooks")
@@ -296,7 +297,7 @@ def apply_sql_migrations() -> None:
     if not migrations_dir.is_dir():
         return
 
-    with sqlite3.connect(DB_PATH) as conn:
+    with closing(sqlite3.connect(DB_PATH)) as conn:
         # A migration .sql assumes the legacy `turns` table already exists. On a
         # fresh/empty database there is nothing to migrate -- init_database()
         # creates the current schema and records migrations as applied -- so
@@ -338,6 +339,7 @@ def apply_sql_migrations() -> None:
                     conn.execute("INSERT INTO schema_migrations (version) VALUES (?)", (version,))
                     conn.commit()
                 except Exception as e:
+                    conn.rollback()  # or the next commit would keep half of it
                     # Don't abort the whole install: init_database() runs next and
                     # brings the schema to the current version via its own idempotent
                     # logic. Leave this migration unrecorded so it retries later,
@@ -491,7 +493,8 @@ def read_settings_or_exit() -> dict:
     if not SETTINGS_PATH.exists():
         return {}
     try:
-        settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        # utf-8-sig: Windows PowerShell 5 saves UTF-8 files with a BOM.
+        settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"ERROR: {SETTINGS_PATH} exists but could not be read as JSON: {exc}")
         print("Fix or remove the file, then re-run the installer.")

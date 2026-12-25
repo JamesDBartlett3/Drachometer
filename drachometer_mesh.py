@@ -52,7 +52,9 @@ import argparse
 import gzip
 import hashlib
 import ipaddress
+import itertools
 import json
+import os
 import platform
 import re
 import socket
@@ -109,6 +111,8 @@ PROPAGATION_WINDOW = 15         # rolling window of records for mean propagation
 PEER_ACTIVE_TTL = 45            # seconds a peer stays "active" after last successful contact
 PEER_FAIL_THRESHOLD = 3         # consecutive sync failures before a peer is "dark"
 REDISCOVERY_COOLDOWN_SECONDS = 300  # min gap between rediscovery scans for the same dark peer
+PEER_SEARCH_SECONDS = 60        # first gap between scans for a mesh joined without an address
+PEER_SEARCH_MAX_SECONDS = 3600  # the gap doubles up to this
 REFUSED_PEER_TTL = 600          # seconds a refused peer stays in the warning after last contact
 
 # Serializes oplog application *within* this process; WAL + busy_timeout handle
@@ -119,6 +123,7 @@ _METRICS = {
     "dedupes": 0,
     "conflicts": 0,
     "rejected": 0,
+    "failed_events": 0,
     "failed_sync_attempts": 0,
     "last_sync_at": None,
     "last_sync_peer": None,
@@ -136,6 +141,7 @@ _RUNTIME_LOCK = threading.RLock()
 _RUNTIME: dict = {
     "server": None,             # the live _ThreadingHTTPServer, if any
     "stop_event": None,         # threading.Event used to stop the gossip daemon
+    "listen_problem": None,     # why the server is not accepting connections
     "app_version": common.APP_VERSION,
     "refused_peers": {},        # node_id or address -> why we do not sync with it
     "started_at": None,         # epoch seconds when the current mesh came up
@@ -227,18 +233,19 @@ def normalize_config(cfg: dict | None) -> dict | None:
 
 def load_config() -> dict | None:
     try:
-        return normalize_config(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+        return normalize_config(json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig")))
     except (OSError, json.JSONDecodeError, ValueError):
         return None
+
+
+_CONFIG_LOCK = threading.RLock()  # held from reading the file to writing it back
 
 
 def save_config(cfg: dict) -> None:
     payload = normalize_config(cfg)
     if payload is None:
         return
-    CONFIG_PATH.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
+    common.write_json_atomic(CONFIG_PATH, payload, backup=False)
 
 
 def is_enabled() -> bool:
@@ -252,11 +259,12 @@ def make_mesh_id(name: str) -> str:
     return f"{slug}-{uuid.uuid4().hex[:8]}"
 
 
-def detect_lan_ip() -> str:
-    """Best-effort primary LAN IPv4 (no packets are actually sent)."""
+def detect_lan_ip(towards: str = "203.0.113.1") -> str:
+    """This machine's IPv4 on the network that leads to ``towards`` (by default
+    TEST-NET-3, so the primary network). Best effort; no packets are sent."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        s.connect(("203.0.113.1", 9))  # TEST-NET-3; routing lookup only
+        s.connect((towards, 9))  # routing lookup only
         return s.getsockname()[0]
     except OSError:
         return "127.0.0.1"
@@ -351,6 +359,7 @@ def reset_metrics() -> None:
             "dedupes": 0,
             "conflicts": 0,
             "rejected": 0,
+            "failed_events": 0,
             "failed_sync_attempts": 0,
             "last_sync_at": None,
             "last_sync_peer": None,
@@ -569,7 +578,15 @@ def _reject_event(ev, reason: str) -> bool:
 _PAYLOAD_REQUIRED_STR: dict[str, set[str]] = {
     "turn": {"session_id", "turn_id", "recorded_at", "machine_id"},
 }
+_PAYLOAD_COUNTS = ("input_tokens", "output_tokens", "cache_read_tokens",
+                   "cache_creation_tokens", "session_start")
 _SCALAR_TYPES = (str, int, float, bool)
+
+
+def _is_count(value: object) -> bool:
+    """A whole number that SQLite, JSON and JavaScript all store exactly.
+    SQLite would also accept text in a number column, and pass it on."""
+    return type(value) is int and 0 <= value < 2 ** 53
 
 
 def _payload_is_well_typed(entity: str, payload: dict) -> bool:
@@ -578,9 +595,12 @@ def _payload_is_well_typed(entity: str, payload: dict) -> bool:
     A hash-valid event can still carry wrong-typed payload fields (a buggy or
     version-mismatched peer): a dict/list/None where the projection expects a
     string raises deep inside the sqlite write and used to roll back the whole
-    sync batch. Scalars-only, plus the NOT NULL string keys ``entity`` needs.
+    sync batch. Scalars-only, plus the NOT NULL string keys ``entity`` needs
+    and whole numbers wherever something is counted.
     """
     if not all(isinstance(payload.get(key), str) for key in _PAYLOAD_REQUIRED_STR[entity]):
+        return False
+    if not all(_is_count(payload.get(key, 0)) for key in _PAYLOAD_COUNTS):
         return False
     return all(
         isinstance(value, _SCALAR_TYPES) or value is None
@@ -588,11 +608,16 @@ def _payload_is_well_typed(entity: str, payload: dict) -> bool:
     )
 
 
-def apply_event(conn: sqlite3.Connection, ev: dict) -> bool:
+def apply_event(conn: sqlite3.Connection, ev: dict, purged_before: str | None = None) -> bool:
     """Store a (possibly remote) event and project it. Returns True if new.
 
     Idempotent: the oplog primary key drops duplicates, so a replayed or
-    re-gossiped event is silently ignored.
+    re-gossiped event is silently ignored. So is usage from before
+    ``purged_before``, which this machine has chosen not to keep.
+
+    An event is stored together with its effect on ``turns`` or not at all: if
+    the projection fails, the error is raised and the event stays missing here,
+    so a later sync asks for it again.
 
     Incoming events are never trusted verbatim: ``event_id`` must equal the
     content hash of the payload it claims to carry, and the envelope fields
@@ -610,8 +635,11 @@ def apply_event(conn: sqlite3.Connection, ev: dict) -> bool:
         origin_node = str(ev["origin_node"] or "")
         created_at = str(ev["created_at"])
         event_id = str(ev.get("event_id") or "")
-    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return _reject_event(ev, "malformed envelope")
+    if not _is_count(lamport):
+        # Our own next event gets the highest clock plus one.
+        return _reject_event(ev, "lamport clock out of range")
     if not isinstance(payload, dict):
         # The payload JSON string can decode to any JSON value; a non-dict
         # would raise AttributeError in the well-typed check below and (in
@@ -634,15 +662,32 @@ def apply_event(conn: sqlite3.Connection, ev: dict) -> bool:
         return _reject_event(ev, "payload field types invalid")
     if payload["machine_id"] != origin_node:
         return _reject_event(ev, "origin_node is not the machine that recorded the turn")
-    canonical = _canonical(payload)
-    cur = conn.execute(
-        """INSERT OR IGNORE INTO oplog
-               (event_id, origin_node, lamport, created_at, entity, op, payload)
-           VALUES (?, ?, ?, ?, ?, ?, ?)""",
-        (event_id, origin_node, lamport, created_at,
-         entity, op, canonical),
-    )
-    if cur.rowcount == 0:
+    if purged_before and payload["recorded_at"] < purged_before:
+        return False
+    conn.execute("SAVEPOINT event")
+    try:
+        is_new = conn.execute(
+            """INSERT OR IGNORE INTO oplog
+                   (event_id, origin_node, lamport, created_at, entity, op, payload)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (event_id, origin_node, lamport, created_at, entity, op, _canonical(payload)),
+        ).rowcount > 0
+        projected = is_new and _project_turn(conn, payload)
+        conn.execute("RELEASE event")
+    except Exception as exc:
+        conn.execute("ROLLBACK TO event")
+        conn.execute("RELEASE event")
+        _record_metric("failed_events")
+        log(
+            "event not stored: its projection failed",
+            level="warning",
+            event="projection_error",
+            entity=entity,
+            event_id=event_id,
+            error=str(exc),
+        )
+        raise
+    if not is_new:
         _record_metric("dedupes")
         log(
             "event duplicate suppressed",
@@ -652,22 +697,6 @@ def apply_event(conn: sqlite3.Connection, ev: dict) -> bool:
             event_id=ev.get("event_id"),
         )
         return False
-    projected = True
-    try:
-        projected = _project_turn(conn, payload)
-    except Exception as exc:
-        # One bad event must not roll back the whole sync batch: the oplog
-        # insert above stands (so the event is never re-fetched), only the
-        # projection into turns is skipped.
-        log(
-            "event projection failed; kept in oplog, projection skipped",
-            level="warning",
-            event="projection_error",
-            entity=entity,
-            event_id=event_id,
-            error=str(exc),
-        )
-        projected = False
     if not projected:
         log(
             "event applied without projection change",
@@ -688,19 +717,33 @@ def local_origin_counts(conn: sqlite3.Connection) -> dict[str, int]:
     }
 
 
+_FINGERPRINTS: dict[str, tuple[tuple, dict[str, str]]] = {}  # database path -> (state, result)
+
+
 def origin_fingerprints(conn: sqlite3.Connection) -> dict[str, str]:
     """Hash of the exact set of event ids held for each origin.
 
     Counts cannot say whether a peer has something we lack once either side
     deletes events (retention, compaction): the counts drop, or stay equal
     while the contents differ. Equal fingerprints mean equal sets.
+
+    Every request and every sync needs them, and hashing a long history takes
+    half a second, so they are kept until the oplog changes.
     """
+    path = conn.execute("PRAGMA database_list").fetchone()[2]
+    state = (*conn.execute("SELECT COUNT(*), MAX(rowid), TOTAL(lamport) FROM oplog").fetchone(),
+             conn.execute("SELECT event_id FROM oplog ORDER BY rowid DESC LIMIT 1").fetchone())
+    held = _FINGERPRINTS.get(path)
+    if path and held and held[0] == state:
+        return held[1]
     digests: dict = {}
     for origin, event_id in conn.execute(
         "SELECT origin_node, event_id FROM oplog ORDER BY event_id"
     ):
         digests.setdefault(origin, hashlib.sha256()).update(f"{event_id}\n".encode("utf-8"))
-    return {origin: digest.hexdigest() for origin, digest in digests.items()}
+    fingerprints = {origin: digest.hexdigest() for origin, digest in digests.items()}
+    _FINGERPRINTS[path] = (state, fingerprints)
+    return fingerprints
 
 
 # (db, peer, origin) -> (peer's fingerprint, our fingerprint) as of the last
@@ -864,7 +907,7 @@ def _valid_totals_row(row: object, machine_id: str) -> tuple | None:
         return None
     if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d", keys[1]):
         return None
-    if not all(type(v) is int and v >= 0 for v in (*numbers, rev)):
+    if not all(_is_count(v) for v in (*numbers, rev)):
         return None
     return (*keys, *numbers, common.encode_tool_counts(common.decode_tool_counts(tools)), rev)
 
@@ -1062,8 +1105,10 @@ class _PeerRegistry:
     """Configured seeds plus peers learned via startup registration."""
 
     def __init__(self, cfg: dict):
-        self._cfg = cfg
+        self._mesh_id = cfg.get("mesh_id")
         self._peers = set(cfg.get("peers") or [])
+        nodes = cfg.get("peer_nodes")
+        self._nodes = dict(nodes) if isinstance(nodes, dict) else {}  # address -> machine id
         self._lock = threading.Lock()
 
     def all(self) -> list[str]:
@@ -1079,11 +1124,40 @@ class _PeerRegistry:
             if peer in self._peers:
                 return
             self._peers.add(peer)
-            self._cfg["peers"] = sorted(self._peers)
-        try:
-            save_config(self._cfg)
-        except OSError:
-            pass
+        self._save()
+
+    def note_active(self, active: dict[str, str]) -> None:
+        """Remember which machine answers at which address, and drop the old
+        address of one that has moved. Host names stay: someone chose them."""
+        with self._lock:
+            before = (set(self._peers), dict(self._nodes))
+            self._nodes.update({a: n for a, n in active.items() if a in self._peers and n})
+            here = set(active.values())
+            moved = {a for a in self._peers
+                     if a not in active and self._nodes.get(a) in here
+                     and _is_ipv4(a.rpartition(":")[0])}
+            self._peers -= moved
+            self._nodes = {a: n for a, n in self._nodes.items() if a in self._peers}
+            if before == (self._peers, self._nodes):
+                return
+        for address in sorted(moved):
+            log(f"forgot {address}: that machine now answers at another address")
+        self._save()
+
+    def _save(self) -> None:
+        """Update only the peers in the config file, and only while it is still
+        about this mesh: a sync that ends late must not undo leaving it."""
+        with self._lock:
+            peers, nodes = sorted(self._peers), dict(self._nodes)
+        with _CONFIG_LOCK:
+            stored = load_config()
+            if not stored or stored.get("mesh_id") != self._mesh_id:
+                return
+            stored.update(peers=peers, peer_nodes=nodes)
+            try:
+                save_config(stored)
+            except OSError:
+                pass
 
 
 def _make_mesh_handler(cfg: dict, registry: _PeerRegistry, app_version: str,
@@ -1260,7 +1334,8 @@ def _make_mesh_handler(cfg: dict, registry: _PeerRegistry, app_version: str,
 
 class _ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # On Windows this option would let two programs listen on the same port.
+    allow_reuse_address = os.name != "nt"
 
     def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True, inherited_socket: int | None = None):
         self._inherited_socket = inherited_socket is not None
@@ -1346,7 +1421,7 @@ def sync_with_peer(cfg: dict, peer: str) -> int:
                 settled_key = (str(DB_PATH), peer, origin)
                 if theirs == ours or _SETTLED.get(settled_key) == (theirs, ours):
                     continue
-                applied_before = applied
+                applied_before, incomplete = applied, False
                 remote_ids = _get_json(
                     peer,
                     _mesh_path("/mesh/event-ids", cfg["mesh_id"], origin=origin, since=watermark),
@@ -1372,12 +1447,17 @@ def sync_with_peer(cfg: dict, peer: str) -> int:
                         origin=origin,
                         batch_size=len(batch),
                     )
-                    with _APPLY_LOCK, connect() as conn:
+                    with _APPLY_LOCK, _db() as conn:
+                        # The hook may have purged since the ids were listed.
+                        conn.execute("BEGIN IMMEDIATE")
+                        purged_before = compaction_watermark(conn)
                         for ev in events:
-                            if apply_event(conn, ev):
-                                applied += 1
+                            try:
+                                applied += apply_event(conn, ev, purged_before)
+                            except Exception:  # logged there; the others still count
+                                incomplete = True
                         conn.commit()
-                if applied == applied_before:
+                if applied == applied_before and not incomplete:
                     _SETTLED[settled_key] = (theirs, ours)
             # After the turns: a total only ever replaces detail that is missing.
             _pull_totals(cfg, peer, remote.get("totals") or {})
@@ -1476,21 +1556,68 @@ def _rediscover_peer(cfg: dict, registry: _PeerRegistry, peer: str) -> None:
         port = int(port_str)
     except ValueError:
         return
-    mesh_id = cfg.get("mesh_id")
+    _adopt_peers(cfg, registry, port, [subnet])
+
+
+def _adopt_peers(cfg: dict, registry: _PeerRegistry, port: int,
+                 subnets: list[str] | None = None) -> None:
+    """Scan for machines of our mesh (all local subnets by default) and add them."""
     try:
-        found = discover_meshes(port=port, subnets=[subnet])
+        found = discover_meshes(port=port, subnets=subnets)
     except Exception as exc:
-        log(f"rediscovery scan error for {peer}: {exc}", level="warning")
+        log(f"peer scan error: {exc}", level="warning")
         return
     known = set(registry.all())
+    if port == int(cfg.get("listen_port", DEFAULT_PORT)):
+        known |= {f"{ip}:{port}" for ip in _own_ips()}  # the scan also finds this machine
     for entry in found.get("meshes", []):
-        if entry.get("mesh_id") != mesh_id:
+        if entry.get("mesh_id") != cfg.get("mesh_id"):
             continue
         for node in entry.get("nodes", []):
             advertise = node.get("advertise")
             if advertise and advertise not in known:
                 registry.add(advertise)
-                log(f"rediscovered peer {advertise} on {subnet} (was looking for {peer})")
+                log(f"found peer {advertise} on {', '.join(found.get('subnets') or [])}")
+
+
+def _is_loopback(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host.lower() == "localhost"
+
+
+def _is_local_address(ip: str) -> bool:
+    """True while one of this machine's network interfaces has ``ip``."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.bind((ip, 0))
+            return True
+        except OSError:
+            return False
+
+
+def _own_address(cfg: dict, peer: str | None = None) -> str | None:
+    """The ``host:port`` at which ``peer`` can reach this machine, or None if
+    it cannot. Worked out anew each time: a laptop's address changes, and a
+    machine on several networks has one on each.
+    """
+    peer_host = peer.rpartition(":")[0] if peer else ""
+    listen = cfg.get("listen_host") or "0.0.0.0"
+    chosen = str(cfg.get("advertise_host") or "")
+    if listen == "127.0.0.1":
+        host = listen
+    elif chosen and (cfg.get("advertise_fixed") or not _is_ipv4(chosen)):
+        host = chosen
+    elif listen != "0.0.0.0":
+        if not _is_local_address(listen):
+            return None  # the network it belonged to is gone
+        host = listen
+    else:
+        host = detect_lan_ip(peer_host) if peer_host else detect_lan_ip()
+    if _is_loopback(host) and not _is_loopback(peer_host):
+        return None
+    return f"{host}:{cfg.get('advertise_port', DEFAULT_PORT)}"
 
 
 def _announce(cfg: dict, registry: _PeerRegistry) -> None:
@@ -1499,14 +1626,13 @@ def _announce(cfg: dict, registry: _PeerRegistry) -> None:
     recovers a peer that can no longer reach us (e.g. our address changed)
     even though that peer's own outbound attempts to us keep failing --
     its inability to reach us is irrelevant, since we're the one reaching it."""
-    advertise = f"{cfg.get('advertise_host')}:{cfg.get('advertise_port', DEFAULT_PORT)}"
     for peer in registry.all():
         try:
             _post_json(peer, "/mesh/announce",
                        {"mesh_id": cfg["mesh_id"], "node_id": cfg["node_id"],
                         "name": common.machine_identity().get("name"),
                         "schema_version": SCHEMA_VERSION,
-                        "advertise": advertise}, timeout=5.0)
+                        "advertise": _own_address(cfg, peer)}, timeout=5.0)
         except Exception as exc:
             log(f"announce error {peer}: {exc}")
 
@@ -1514,7 +1640,9 @@ def _announce(cfg: dict, registry: _PeerRegistry) -> None:
 def start_mesh(app_version: str = "", db_path: Path | None = None, inherited_socket: int | None = None) -> bool:
     """Start the mesh HTTP server and gossip daemon if mesh is enabled.
 
-    Returns True if mesh was started. Safe to call from the dashboard server; all
+    Returns True if the server accepts connections. If its address or port is
+    not available, the daemon still syncs from peers, tries again every round,
+    and ``runtime_status`` says what is wrong. Safe to call from the dashboard server; all
     work happens on daemon threads. Any previously-running mesh (started in this
     process) is stopped first so create/join/leave can reconfigure at runtime.
     """
@@ -1539,18 +1667,35 @@ def start_mesh(app_version: str = "", db_path: Path | None = None, inherited_soc
     host = cfg.get("listen_host", "0.0.0.0")
     port = int(cfg.get("listen_port", DEFAULT_PORT))
     handler = _make_mesh_handler(cfg, registry, app_version, db_path)
-    try:
-        server = _ThreadingHTTPServer((host, port), handler, inherited_socket=inherited_socket)
-    except OSError as exc:
-        log(f"mesh server bind failed on {host}:{port}: {exc}")
-        return False
-
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    log(f"mesh server listening on {host}:{port} (mesh_id={cfg['mesh_id']})")
-
     stop_event = threading.Event()
+
+    def _listen(inherited: int | None = None) -> bool:
+        try:
+            server = _ThreadingHTTPServer((host, port), handler, inherited_socket=inherited)
+        except OSError as exc:
+            problem = {"reason": "port_in_use" if _is_local_address(host) else "address_gone",
+                       "host": host, "port": port}
+            with _RUNTIME_LOCK:
+                is_news = _RUNTIME["listen_problem"] != problem
+                if not stop_event.is_set():
+                    _RUNTIME["listen_problem"] = problem
+            if is_news:
+                log(f"mesh server cannot listen on {host}:{port}, will keep trying: {exc}",
+                    level="warning")
+            return False
+        with _RUNTIME_LOCK:
+            stopped = stop_event.is_set()
+            if not stopped:
+                _RUNTIME.update(server=server, listen_problem=None)
+        if stopped:
+            server.server_close()
+            return False
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        log(f"mesh server listening on {host}:{port} (mesh_id={cfg['mesh_id']})")
+        return True
+
     with _RUNTIME_LOCK:
-        _RUNTIME["server"] = server
+        _RUNTIME["listen_problem"] = None
         _RUNTIME["stop_event"] = stop_event
         _RUNTIME["app_version"] = app_version
         _RUNTIME["refused_peers"] = {}
@@ -1560,16 +1705,26 @@ def start_mesh(app_version: str = "", db_path: Path | None = None, inherited_soc
         _RUNTIME["prop_recorded"] = seed_prop_ids
         _RUNTIME["peer_fail_counts"] = {}
         _RUNTIME["peer_last_rediscovery"] = {}
+    listening = _listen(inherited_socket)
 
     def _daemon():
         interval = int(cfg.get("sync_interval_seconds", DEFAULT_SYNC_INTERVAL))
+        search_at, search_gap = 0.0, PEER_SEARCH_SECONDS
         while not stop_event.is_set():
+            with _RUNTIME_LOCK:
+                has_server = _RUNTIME.get("server") is not None
+            if not has_server:
+                _listen()
+            if cfg.get("find_peers") and not registry.all() and time.monotonic() >= search_at:
+                _adopt_peers(cfg, registry, port)
+                search_at = time.monotonic() + search_gap
+                search_gap = min(search_gap * 2, PEER_SEARCH_MAX_SECONDS)
             _announce(cfg, registry)  # heartbeat: re-registers us with every known peer
             sync_round(cfg, registry)
             stop_event.wait(interval)
 
     threading.Thread(target=_daemon, daemon=True).start()
-    return True
+    return listening
 
 
 def stop_mesh() -> bool:
@@ -1582,6 +1737,7 @@ def stop_mesh() -> bool:
         stop_event = _RUNTIME.get("stop_event")
         _RUNTIME["server"] = None
         _RUNTIME["stop_event"] = None
+        _RUNTIME["listen_problem"] = None
         _RUNTIME["started_at"] = None
         _RUNTIME["refused_peers"] = {}
         _RUNTIME["syncing"] = False
@@ -1598,8 +1754,7 @@ def stop_mesh() -> bool:
         except Exception:
             pass
         log("mesh server stopped")
-        return True
-    return False
+    return server is not None or stop_event is not None
 
 
 # --------------------------------------------------------------------------- #
@@ -1777,17 +1932,30 @@ def list_local_subnets(fallback_prefix: int = 24) -> list[str]:
 
 
 def _hosts_for_subnets(subnets: list[str], cap: int = DISCOVERY_MAX_HOSTS) -> list[str]:
-    hosts: list[str] = []
+    """Addresses to scan, at most ``cap``. The network with the default route
+    comes first and then the smaller ones, so that a large virtual network
+    (WSL, Hyper-V) cannot use up the cap before the real one is reached."""
+    own = ipaddress.ip_address(detect_lan_ip())
+    networks = []
     for cidr in subnets:
         try:
-            net = ipaddress.ip_network(cidr, strict=False)
+            networks.append(ipaddress.ip_network(cidr, strict=False))
         except ValueError:
             continue
-        for host in net.hosts():
-            hosts.append(str(host))
-            if len(hosts) >= cap:
-                return hosts
+    networks.sort(key=lambda net: (own not in net, net.num_addresses))
+    hosts: list[str] = []
+    for net in networks:
+        candidates = net.hosts()
+        if own in net and net.num_addresses > cap:  # too large: the part around us
+            start = max(int(net.network_address) + 1, int(own) - cap // 2)
+            candidates = (net.network_address + i
+                          for i in range(start - int(net.network_address), net.num_addresses - 1))
+        hosts += [str(host) for host in itertools.islice(candidates, cap - len(hosts))]
     return hosts
+
+
+def _own_ips() -> set[str]:
+    return {"127.0.0.1", *list_local_ipv4s(), *(ip for ip, _ in list_local_interfaces())}
 
 
 def probe_discovery(host: str, port: int = DEFAULT_PORT,
@@ -1816,9 +1984,11 @@ def probe_discovery(host: str, port: int = DEFAULT_PORT,
         return None
     if not isinstance(answer, dict) or not answer.get("ok"):
         return None
+    # Early releases named their mesh instead of saying whether it matches.
+    matches = answer.get("mesh_id_match", bool(mesh_id) and answer.get("mesh_id") == mesh_id)
     result = {
         "advertise": f"{host}:{port}",
-        "mesh_id_match": bool(answer.get("mesh_id_match")),
+        "mesh_id_match": bool(matches),
         "schema_version": answer.get("schema_version"),
     }
     if mesh_id and result["mesh_id_match"]:
@@ -1954,6 +2124,7 @@ def _update_liveness_and_propagation(cfg: dict, registry: _PeerRegistry) -> None
             peer_has[peer] = set()
     with _RUNTIME_LOCK:
         _RUNTIME["active_peers"] = active
+    registry.note_active({peer: info["node_id"] for peer, info in active.items()})
     if not active:
         return  # nothing to propagate to; propagation time is undefined
     try:
@@ -2067,6 +2238,12 @@ def runtime_status() -> dict:
         last_sync_at = _RUNTIME.get("last_sync_at")
         running = _RUNTIME.get("server") is not None
         last_scan = _RUNTIME.get("last_scan")
+        listen_problem = _RUNTIME.get("listen_problem")
+    listen_host = cfg.get("listen_host") or "0.0.0.0"
+    if running and not _is_local_address(listen_host):
+        # The server is still there, but nothing can arrive at this address.
+        listen_problem = {"reason": "address_gone", "host": listen_host,
+                          "port": int(cfg.get("listen_port", DEFAULT_PORT))}
     unmatched = []
     if last_scan:
         unmatched = list(last_scan.get("unmatched_nodes") or [])
@@ -2079,6 +2256,8 @@ def runtime_status() -> dict:
         "app_version": _current_app_version(),
         "version_warning": version_warning() if enabled else None,
         "mesh_name": (cfg.get("mesh_id") or "").rpartition("-")[0] if enabled else None,
+        "listen_problem": listen_problem if enabled else None,
+        "searching_for_peers": enabled and bool(cfg.get("find_peers")) and not cfg.get("peers"),
         "connected": enabled and len(peers) >= 1,
         "peer_count": len(peers),
         "active_peers": peers,
@@ -2089,13 +2268,13 @@ def runtime_status() -> dict:
         "mean_propagation_seconds": mean_propagation_seconds() if enabled else None,
         "adjacent_meshes": [],
         "nearby_nodes": unmatched,
-        "listen_host": cfg.get("listen_host", "0.0.0.0"),
+        "listen_host": listen_host,
         "listen_port": int(cfg.get("listen_port", DEFAULT_PORT)),
         # What other nodes should be told to reach us: the advertise address
         # pairs with the mesh id in the share string the dashboard copies.
+        # None when no other machine can reach us.
         "lan_ip": detect_lan_ip(),
-        "advertise": f"{cfg.get('advertise_host') or detect_lan_ip()}:"
-                     f"{cfg.get('advertise_port', DEFAULT_PORT)}",
+        "advertise": _own_address(cfg),
     }
 
 
@@ -2160,17 +2339,20 @@ def set_listen_host(host: str | None) -> dict:
     string), so changing interfaces without updating it would advertise an
     address that may no longer accept mesh connections.
     """
-    cfg = load_config()
-    if not cfg:
+    if not load_config():
         return {"ok": False, "error": "mesh is not configured"}
     if host not in {None, "", "0.0.0.0", "127.0.0.1"} and host not in {
         ip for ip, _ in list_local_interfaces()
     }:
         return {"ok": False, "error": f"not a local interface address: {host}"}
-    cfg["listen_host"] = host or "0.0.0.0"
-    previous_advertise = cfg.get("advertise_host")
-    cfg["advertise_host"] = _advertise_for_listen(cfg["listen_host"], previous_advertise)
-    save_config(cfg)
+    with _CONFIG_LOCK:
+        cfg = load_config() or {}
+        cfg["listen_host"] = host or "0.0.0.0"
+        previous_advertise = cfg.get("advertise_host")
+        cfg["advertise_host"] = _advertise_for_listen(cfg["listen_host"], previous_advertise)
+        if cfg["advertise_host"] != previous_advertise:
+            cfg.pop("advertise_fixed", None)
+        save_config(cfg)
     log(f"listen host set to {cfg['listen_host']}; advertise host {cfg['advertise_host']}")
     if cfg["advertise_host"] != previous_advertise:
         log(
@@ -2192,6 +2374,12 @@ def set_listen_host(host: str | None) -> dict:
 # --------------------------------------------------------------------------- #
 # Runtime create / join / leave (invoked from the dashboard control API)
 # --------------------------------------------------------------------------- #
+def _forget_peers(cfg: dict) -> None:
+    cfg["peers"] = []
+    cfg.pop("peer_nodes", None)
+    cfg.pop("find_peers", None)
+
+
 def leave_mesh() -> dict:
     """Leave the current mesh: stop replicating and clear the mesh identity.
 
@@ -2200,12 +2388,13 @@ def leave_mesh() -> dict:
     time, so leaving fully clears ``mesh_id`` and configured peers.
     """
     stop_mesh()
-    cfg = load_config() or {}
-    left = cfg.get("mesh_id")
-    cfg["enabled"] = False
-    cfg["mesh_id"] = None
-    cfg["peers"] = []
-    save_config(cfg)
+    with _CONFIG_LOCK:
+        cfg = load_config() or {}
+        left = cfg.get("mesh_id")
+        cfg["enabled"] = False
+        cfg["mesh_id"] = None
+        _forget_peers(cfg)
+        save_config(cfg)
     with _RUNTIME_LOCK:
         _RUNTIME["prop_seconds"] = deque(maxlen=PROPAGATION_WINDOW)
         _RUNTIME["prop_recorded"] = set()
@@ -2244,6 +2433,8 @@ def join_mesh_runtime(mesh_id: str, port: int = DEFAULT_PORT, advertise: str | N
 def _new_node_config(mesh_id: str, port: int, advertise: str | None,
                      peers: list[str], existing: dict | None) -> dict:
     cfg = dict(existing or {})
+    if cfg.get("mesh_id") not in (None, mesh_id):
+        _forget_peers(cfg)  # they belong to the mesh this machine was in
     cfg["enabled"] = True
     cfg["node_id"] = common.machine_identity()["machine_id"]  # stable across re-runs
     cfg["mesh_id"] = mesh_id
@@ -2251,6 +2442,8 @@ def _new_node_config(mesh_id: str, port: int, advertise: str | None,
     cfg.setdefault("listen_host", "0.0.0.0")
     cfg["listen_port"] = port
     cfg["advertise_host"] = advertise or cfg.get("advertise_host") or detect_lan_ip()
+    if advertise:
+        cfg["advertise_fixed"] = True  # given by the user, so never replaced by a detected one
     cfg["advertise_port"] = port
     merged = sorted(set(cfg.get("peers") or []) | set(peers))
     cfg["peers"] = merged
@@ -2287,8 +2480,10 @@ def enable_new_mesh(name: str | None = None, port: int = DEFAULT_PORT,
 
 def join_mesh(mesh_id: str, port: int = DEFAULT_PORT, advertise: str | None = None,
               peers: list[str] | None = None) -> tuple[dict, int]:
-    """Join an existing mesh by id, preserving node identity and local history."""
+    """Join an existing mesh by id, preserving node identity and local history.
+    Without the address of a peer, the running mesh scans the local subnets."""
     cfg = _new_node_config(mesh_id, port, advertise, peers or [], load_config())
+    cfg["find_peers"] = not cfg["peers"]
     save_config(cfg)
     with _db() as conn:
         ensure_schema(conn)
@@ -2370,7 +2565,7 @@ def cmd_init(args) -> int:
 def cmd_join(args) -> int:
     cfg, emitted = join_mesh(args.mesh_id, args.port, args.advertise, args.peer or [])
     print(f"Joined mesh {cfg['mesh_id']} as node {cfg['node_id']}.")
-    print(f"  peers: {', '.join(cfg['peers']) or '(none yet)'}")
+    print(f"  peers: {', '.join(cfg['peers']) or '(none given; will look for them on the local subnets)'}")
     print(f"  backfilled {emitted} local event(s); they will replicate to peers.")
     return 0
 
@@ -2568,8 +2763,8 @@ def run_self_test() -> dict:
                 (session_id, turn_id),
             ).fetchone()
 
-    global DB_PATH, LOG_PATH
-    old_db_path, old_log_path = DB_PATH, LOG_PATH
+    global DB_PATH, LOG_PATH, CONFIG_PATH
+    old_db_path, old_log_path, old_mesh_path = DB_PATH, LOG_PATH, CONFIG_PATH
     old_machine_path, old_config_path = common.MACHINE_PATH, common.MESH_CONFIG_PATH
     old_runtime = {k: _RUNTIME[k] for k in ("app_version", "refused_peers")}
     tmp = tempfile.TemporaryDirectory(prefix="drach-mesh-selftest-")
@@ -2577,9 +2772,10 @@ def run_self_test() -> dict:
     try:
         tmp_path = Path(tmp.name)
         # Safety net for any stray _db() call: point module globals into the
-        # sandbox, never at the real database or log.
+        # sandbox, never at the real database, log or configuration.
         DB_PATH = tmp_path / "unused.db"
         LOG_PATH = tmp_path / "selftest.log"
+        CONFIG_PATH = tmp_path / "mesh.json"
         common.MACHINE_PATH = tmp_path / "machine.json"
         common.MESH_CONFIG_PATH = tmp_path / "mesh.json"
         _RUNTIME.update(app_version="1.0.0", refused_peers={})
@@ -2954,7 +3150,7 @@ def run_self_test() -> dict:
         for server in servers:
             server.shutdown()
             server.server_close()
-        DB_PATH, LOG_PATH = old_db_path, old_log_path
+        DB_PATH, LOG_PATH, CONFIG_PATH = old_db_path, old_log_path, old_mesh_path
         common.MACHINE_PATH, common.MESH_CONFIG_PATH = old_machine_path, old_config_path
         _RUNTIME.update(old_runtime)
         try:

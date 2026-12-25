@@ -871,6 +871,11 @@
       .tree-toggle {
         display: inline-block;
         width: 13px;
+        padding: 0;
+        border: 0;
+        background: none;
+        text-align: left;
+        cursor: inherit;
         color: var(--muted);
         font-size: 10px;
       }
@@ -1063,10 +1068,10 @@
       // fallbacks in drachometer_common.py. Overlaid at startup by
       // loadPricing() from drachometer-pricing.json (repo-hosted, kept fresh by a GitHub Action).
       let MODEL_PRICING = {
-        fable: { input: 10, output: 50, cacheRead: 1.0, cacheCreate: 12.5 },
+        fable: { input: 8, output: 40, cacheRead: 0.8, cacheCreate: 10 },
         opus: { input: 4, output: 20, cacheRead: 0.4, cacheCreate: 5 },
         sonnet: { input: 2, output: 10, cacheRead: 0.2, cacheCreate: 2.5 },
-        haiku: { input: 1, output: 5, cacheRead: 0.1, cacheCreate: 1.25 },
+        haiku: { input: 0.5, output: 2.5, cacheRead: 0.05, cacheCreate: 0.625 },
       };
       // Used when a turn's model matches no known tier and no per-row price is stored.
       // Costs as $0 (honest "unknown") rather than silently assuming a tier's price.
@@ -1324,6 +1329,13 @@
       // Every freshly loaded database goes through this before the first query.
       function prepareDb() {
         ensureDbSchema();
+        // SQLite keeps text that was put in a number column, and text must
+        // neither be added up nor reach the page as markup.
+        const counts = ["input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens"];
+        ["turns", "usage_hourly"].forEach((table) =>
+          DB.run(`UPDATE ${table} SET ${counts.map((c) => `${c} = CAST(${c} AS INTEGER)`).join(", ")}
+            WHERE ${counts.map((c) => `typeof(${c}) = 'text'`).join(" OR ")}`),
+        );
         DB.run(USAGE_SQL);
         renderMachinePicker();
       }
@@ -1451,7 +1463,8 @@
       }
 
       function fmt(n) {
-        if (n == null) return "0";
+        n = Number(n);
+        if (!Number.isFinite(n)) return "0";
         if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
         if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
         return n.toLocaleString();
@@ -1654,9 +1667,11 @@
       // a git repo at all -- those are excluded from the Repositories tab.
       // Directories it could not check (deleted, or on another machine) are
       // missing from its answer and stay listed by path.
-      const repoRoots = {}; // normPath(cwd) -> root | null (null: git found no repo)
-      const repoNames = {}; // normPath(cwd) -> "host/owner/name" | null (from origin remote)
-      const repoRootsPending = new Set();
+      const repoRoots = Object.create(null); // normPath(cwd) -> root | null (null: git found no repo)
+      const repoNames = Object.create(null); // normPath(cwd) -> "host/owner/name" | null (from origin remote)
+      const repoRootsAsked = new Map(); // normPath(cwd) -> when the server was asked
+      // A directory without a root or a name may get one: git init, a new origin.
+      const REPO_ROOTS_RETRY_MS = 5 * 60 * 1000;
       const REPO_ROOTS_BATCH = 500; // the server's per-request limit
       let allCwdSet = new Set(); // every cwd in the DB, not just the date filter
       let repoGroupByName = false; // preference: group repos by full name, not path
@@ -1671,17 +1686,28 @@
         return best;
       }
 
-      // The directory whose resolved root and name speak for this one.
+      // The directory whose resolved root and name speak for this one: the
+      // nearest with a root, else the topmost one that usage was seen in.
       function repoAnchorFor(key) {
-        return repoRoots[key] ? key : longestObservedAncestor(key) || key;
+        let anchor = key;
+        while (!repoRoots[anchor]) {
+          const parent = longestObservedAncestor(anchor);
+          if (!parent) break;
+          anchor = parent;
+        }
+        return anchor;
       }
 
       async function refreshRepoRoots(cwds) {
+        const now = Date.now();
         const wanted = [...new Set(cwds)].filter(
-          (c) => c && !(c in repoRoots) && !repoRootsPending.has(c),
+          (c) =>
+            c &&
+            !(repoRoots[c] && repoNames[c]) &&
+            !(now - repoRootsAsked.get(c) < REPO_ROOTS_RETRY_MS),
         );
         if (!wanted.length) return false;
-        wanted.forEach((c) => repoRootsPending.add(c));
+        wanted.forEach((c) => repoRootsAsked.set(c, now));
         // An answer changes the Repositories tab: resolved roots regroup
         // rows, and confirmed non-repo cwds drop out of it.
         let changed = false;
@@ -1699,21 +1725,25 @@
             const names = (data && data.names) || {};
             batch.forEach((c) => {
               if (!Object.hasOwn(roots, c)) return; // could not be checked
-              repoRoots[c] = roots[c] ? normPath(roots[c]) : null;
-              repoNames[c] = names[c] || null;
-              changed = true;
+              const root = roots[c] ? normPath(roots[c]) : null;
+              const name = names[c] || null;
+              changed ||= repoRoots[c] !== root || repoNames[c] !== name;
+              repoRoots[c] = root;
+              repoNames[c] = name;
             });
           } catch {
             // Dashboard opened without the server (or the request failed):
             // un-mark so a later reload can retry git resolution.
-            batch.forEach((c) => repoRootsPending.delete(c));
+            batch.forEach((c) => repoRootsAsked.delete(c));
           }
         }
         return changed;
       }
 
       function computeRepoRows(turnRows) {
-        const byRepo = {};
+        // No prototype: a branch can be called "constructor".
+        const byRepo = Object.create(null);
+        const anchors = new Map(); // finding one looks at every directory
         turnRows.forEach((r) => {
           const cwdKey = normPath(r.cwd);
           // Records outside any git repo have no repository to roll up into,
@@ -1723,7 +1753,8 @@
           // raw path. Until then rows briefly render under their raw cwd and
           // regroup (or vanish) when the resolution repaint lands.
           if (!cwdKey || repoRoots[cwdKey] === null) return;
-          const anchor = repoAnchorFor(cwdKey);
+          if (!anchors.has(cwdKey)) anchors.set(cwdKey, repoAnchorFor(cwdKey));
+          const anchor = anchors.get(cwdKey);
           const full = repoGroupByName ? repoNames[anchor] : null;
           // Group by the origin's full name when the preference asks for it
           // and git reported one; repos without a resolvable origin keep
@@ -1735,7 +1766,7 @@
             name: full
               ? full.slice(full.indexOf("/") + 1)
               : repoKey.split("/").filter(Boolean).pop(),
-            branches: {},
+            branches: Object.create(null),
             ...blankAgg(),
           });
           addTurn(g, r);
@@ -1749,6 +1780,27 @@
         }));
       }
 
+      // A real button, so the keyboard can reach it. Its clicks bubble up to
+      // the row, which handles them.
+      function treeToggle(name, hasChildren, open) {
+        if (!hasChildren) return '<span class="tree-toggle"></span>';
+        return `<button type="button" class="tree-toggle" aria-expanded="${open}" aria-label="Details of ${esc(name)}">${open ? "▼" : "▶"}</button>`;
+      }
+
+      // Redrawing removes the focused button, so focus its replacement.
+      function redrawTreeTable(html) {
+        const box = tableContainer();
+        const keyOf = (row) => row.dataset.repoKey ?? row.dataset.folderKey;
+        const row = document.activeElement?.closest("tr.row-toggle");
+        const focused = row && box.contains(row) ? keyOf(row) : null;
+        box.innerHTML = html;
+        if (focused === null) return;
+        [...box.querySelectorAll("tr.row-toggle")]
+          .find((r) => keyOf(r) === focused)
+          ?.querySelector("button.tree-toggle")
+          ?.focus({ preventScroll: true });
+      }
+
       function renderRepoTable() {
         const cols = matrixColumns();
         const sorted = applySorts(computeRepoRows(lastAllTurns), sortState.repos);
@@ -1756,7 +1808,7 @@
           .map((repo) => {
             const open = expandState.repos.has(repo.key);
             let html = `<tr class="row-toggle" data-repo-key="${esc(repo.key)}" title="${esc(repo.key)}">
-      <td class="mono"><span class="tree-toggle">${repo.branchList.length ? (open ? "▼" : "▶") : ""}</span>${esc(repo.name)}</td>
+      <td class="mono">${treeToggle(repo.name, repo.branchList.length > 0, open)}${esc(repo.name)}</td>
       ${usageCells(repo)}
     </tr>`;
             if (open) {
@@ -1772,10 +1824,10 @@
             return html;
           })
           .join("");
-        tableContainer().innerHTML = `<table>
+        redrawTreeTable(`<table>
     ${tableHeaderRow(cols, sortState.repos)}
     ${rows || '<tr><td colspan="7" style="color:var(--muted)">No turns in the selected date range.</td></tr>'}
-  </table>`;
+  </table>`);
       }
 
       // --- Folders matrix: cwd hierarchy, expandable, root expanded one level ---
@@ -1830,15 +1882,15 @@
         const rows = folderTreeToRows(buildFolderTree(lastAllTurns))
           .map(
             (f) => `<tr class="${f.hasChildren ? "row-toggle" : ""}" data-folder-key="${esc(f.path)}" title="${esc(f.path)}">
-      <td class="mono" style="padding-left:${10 + f.depth * 16}px"><span class="tree-toggle">${f.hasChildren ? (expandState.folders.has(f.path) ? "▼" : "▶") : ""}</span>${esc(f.name)}</td>
+      <td class="mono" style="padding-left:${10 + f.depth * 16}px">${treeToggle(f.name, f.hasChildren, expandState.folders.has(f.path))}${esc(f.name)}</td>
       ${usageCells(f)}
     </tr>`,
           )
           .join("");
-        tableContainer().innerHTML = `<table>
+        redrawTreeTable(`<table>
     ${tableHeaderRow(cols, sortState.folders)}
     ${rows || '<tr><td colspan="7" style="color:var(--muted)">No directory data in the selected date range.</td></tr>'}
-  </table>`;
+  </table>`);
       }
 
       function renderSessionTable() {
@@ -2164,7 +2216,7 @@
 
         // Sessions are listed from the turns themselves, each priced at its own
         // model (a session can mix Opus and Sonnet).
-        const costBySession = {};
+        const costBySession = Object.create(null);
         query(`
     SELECT t.session_id, t.input_tokens, t.output_tokens, t.cache_read_tokens,
            t.cache_creation_tokens, COALESCE(m.model_key, t.model) as model,
@@ -2689,7 +2741,6 @@
           s.machine = machineName(s.machine_id);
         });
         lastSessionData = sessions;
-        renderSessionTable();
 
         // Recent turns table
         const turns = query(`
@@ -3260,14 +3311,18 @@
           meshUI.message = null;
           meshUI.status = await meshFetchStatus();
           renderSettingsBody();
-          // Kick off a subnet scan and interface listing (both may take a moment).
+          // Kick off a subnet scan and interface listing. The scan can take
+          // much longer, so the interfaces do not wait for it.
           meshUI.scanning = true;
           renderSettingsBody();
-          const [scan, interfaces] = await Promise.all([meshScan(), fetchInterfaces()]);
-          meshUI.scan = scan;
-          meshUI.interfaces = interfaces;
+          const redraw = () => settingsTab === "mesh" && renderMeshBody();
+          fetchInterfaces().then((interfaces) => {
+            meshUI.interfaces = interfaces;
+            redraw();
+          });
+          meshUI.scan = await meshScan();
           meshUI.scanning = false;
-          renderSettingsBody();
+          redraw();
         } else {
           prefsUI.message = null;
           prefsUI.prefs = await fetchPreferences();
@@ -3375,10 +3430,27 @@
         return parts.join(" ");
       }
 
+      // Says why other machines cannot fetch anything from this one.
+      function listenProblemText(problem) {
+        if (!problem) return "";
+        return (
+          "Other machines cannot sync from this one: " +
+          (problem.reason === "address_gone"
+            ? `it is set to listen on ${problem.host}, which is not an address of this machine at the moment. Choose another one under "Listen interface" in the Mesh Network settings.`
+            : `port ${problem.port} is in use by another program. Drachometer keeps trying.`)
+        );
+      }
+
+      function meshWarningText(status) {
+        return [listenProblemText(status.listen_problem), versionWarningText(status.version_warning)]
+          .filter(Boolean)
+          .join(" ");
+      }
+
       function updateMeshIndicator(status) {
         meshUI.status = status;
         const enabled = status && status.available !== false && status.enabled;
-        const warning = enabled ? versionWarningText(status.version_warning) : "";
+        const warning = enabled ? meshWarningText(status) : "";
         const banner = document.getElementById("version-banner");
         banner.textContent = warning && `\u26a0 ${warning}`;
         banner.style.display = warning ? "block" : "none";
@@ -3713,8 +3785,8 @@
           )}</p>`;
         }
 
-        const versionWarning = s.enabled ? versionWarningText(s.version_warning) : "";
-        if (versionWarning) html += `<p class="mesh-msg error">${esc(versionWarning)}</p>`;
+        const warning = s.enabled ? meshWarningText(s) : "";
+        if (warning) html += `<p class="mesh-msg error">${esc(warning)}</p>`;
 
         // Current mesh panel + one-click share string.
         if (s.enabled) {
@@ -3739,7 +3811,11 @@
                 onclick="this.select()" style="flex:1;min-width:260px" value="${esc(shareString)}" />
               <button class="mesh-btn secondary" id="mesh-share-copy">Copy</button>
             </div>
-            <p class="mesh-msg info">Send this to a peer — pasting it into their "Join by mesh id" box joins them to your mesh.</p>
+            <p class="mesh-msg info">${
+              s.advertise
+                ? `Send this to a peer — pasting it into their "Join by mesh id" box joins them to your mesh.`
+                : "Other machines cannot reach this one at the moment, so there is no address to share, only the mesh id."
+            }</p>
             <div class="mesh-stat-grid">
               <div class="mesh-stat"><div class="label">Peers connected</div><div class="value">${
                 s.peer_count || 0
@@ -3767,7 +3843,11 @@
               )
               .join("")}</ul>`;
           } else {
-            html += `<p class="mesh-msg info">No other active nodes on this mesh yet.</p>`;
+            html += `<p class="mesh-msg info">${
+              s.searching_for_peers
+                ? "Looking for the other machines of this mesh on your local subnets. If none turns up, paste the share string of one of them below; it includes the address."
+                : "No other active nodes on this mesh yet."
+            }</p>`;
           }
 
           html += `<div class="mesh-row">
@@ -3780,13 +3860,17 @@
 
         // Listen interface selector.
         html += `<div class="mesh-section"><h2>Listen interface</h2>
-          <p class="mesh-msg info">Which network interface accepts mesh connections. "All interfaces" (the default) accepts on every NIC; a specific address restricts the listener to that subnet. Changing this restarts the mesh listener and updates the advertised address (the one peers and the share string use) to match, so it never points at an interface that no longer accepts connections.</p>`;
+          <p class="mesh-msg info">Which network interface accepts mesh connections. "All interfaces" (the default) accepts on every NIC; a specific address restricts the listener to that subnet. Changing this restarts the mesh listener and updates the advertised address (the one peers and the share string use) to match, so it never points at an interface that no longer accepts connections. With "Loopback only", other machines cannot fetch this machine's usage; it still fetches theirs.</p>`;
         const ifs = meshUI.interfaces;
         if (ifs && ifs.available !== false) {
-          const current = ifs.listen_host || "0.0.0.0";
+          const current = s.listen_host || "0.0.0.0";
+          const known = ["0.0.0.0", "127.0.0.1", ...(ifs.interfaces || []).map((i) => i.ip)];
           const options = [
             `<option value="0.0.0.0"${current === "0.0.0.0" ? " selected" : ""}>All interfaces (0.0.0.0)</option>`,
             `<option value="127.0.0.1"${current === "127.0.0.1" ? " selected" : ""}>Loopback only (127.0.0.1)</option>`,
+            ...(known.includes(current)
+              ? []
+              : [`<option value="${esc(current)}" selected disabled>${esc(current)} — not available now</option>`]),
             ...(ifs.interfaces || []).map(
               (i) =>
                 `<option value="${esc(i.ip)}"${current === i.ip ? " selected" : ""}>${esc(i.ip)} — ${esc(i.subnet)}</option>`,
@@ -3841,7 +3925,7 @@
 
         // Manual join: one paste box accepting the mesh id, a peer address, or both.
         html += `<div class="mesh-section"><h2>Join by mesh id</h2>
-          <p class="mesh-msg info">Paste the mesh id, a peer address (host:port), or both — separated by a space. Example: <span class="mono">home-abcd1234 192.168.1.10:9874</span></p>
+          <p class="mesh-msg info">Paste a peer's share string: the mesh id and the peer's address (host:port), separated by a space. Example: <span class="mono">home-abcd1234 192.168.1.10:9874</span>. With only the mesh id, this machine looks for the others on your local subnets.</p>
           <div class="mesh-row">
             <input class="mesh-input" id="mesh-join-input" placeholder="home-abcd1234 192.168.1.10:9874"
               style="flex:1;min-width:260px" />
@@ -3856,7 +3940,16 @@
             <button class="mesh-btn" id="mesh-create-btn">Create</button>
           </div></div>`;
 
+        // A scan can end while someone is typing or choosing.
+        const ids = ["mesh-join-input", "mesh-create-name", "mesh-listen-select"];
+        const entered = ids.map((id) => document.getElementById(id)?.value);
+        const focused = ids.indexOf(document.activeElement?.id);
         settingsBody.innerHTML = html;
+        ids.forEach((id, i) => {
+          const field = document.getElementById(id);
+          if (field && entered[i]) field.value = entered[i];
+          if (field && i === focused) field.focus();
+        });
         wireMeshButtons();
       }
 
@@ -3896,6 +3989,8 @@
               type: "error",
               text: result.error || "Operation failed.",
             };
+          } else {
+            settingsBody.querySelectorAll("input:not([readonly])").forEach((i) => (i.value = ""));
           }
         } catch (err) {
           meshUI.message = { type: "error", text: String(err) };

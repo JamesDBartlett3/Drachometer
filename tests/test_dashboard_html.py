@@ -224,6 +224,20 @@ class MachinesAndToolsTest(unittest.TestCase):
         self.assertEqual(run_js(self, js("versionWarningText") + """
             console.log(JSON.stringify(versionWarningText(null)));"""), "")
 
+    def test_warning_about_an_unreachable_machine(self):
+        def text(problem):
+            return run_js(self, js("listenProblemText") + f"""
+                console.log(JSON.stringify(listenProblemText({json.dumps(problem)})));""")
+
+        self.assertIn("listen on 10.0.0.5", text({"reason": "address_gone", "host": "10.0.0.5", "port": 1}))
+        self.assertIn("port 9874 is in use", text({"reason": "port_in_use", "host": "0.0.0.0", "port": 9874}))
+        self.assertEqual(text(None), "")
+
+    def test_text_in_a_number_column_is_not_shown(self):
+        shown = run_js(self, js("fmt") + f"""
+            console.log(JSON.stringify([{json.dumps(HOSTILE)}, null, undefined, 0, 1500, "7"].map(fmt)));""")
+        self.assertEqual(shown, ["0", "0", "0", "0", "1.5K", "7"])
+
     def test_names_from_other_machines_are_escaped(self):
         for field in ("s.machine", "t.machine", "m.name", "m.id"):
             self.assertIn(f"${{esc({field})}}", HTML_SOURCE)
@@ -235,11 +249,14 @@ class RepositoryRowsTest(unittest.TestCase):
     """Runs the page's repository grouping under node against a fake server.
     Usage may only be hidden when the server confirmed it is not a repo."""
 
-    def _rows(self, answers: dict, by_name: bool = False) -> dict:
+    def _rows(self, answers: dict, by_name: bool = False, branch: str = "main",
+              later: dict | None = None) -> dict:
         start = HTML_SOURCE.index("function normPath(p)")
         end = HTML_SOURCE.index("function renderRepoTable()")
         script = f"""
 const costOf = () => 1;
+let now = 1e12;
+Date.now = () => now;
 const answers = {json.dumps(answers)};  // cwd -> [root, name]; absent: unknown
 const requests = [];
 globalThis.fetch = async (url, options) => {{
@@ -258,9 +275,16 @@ globalThis.fetch = async (url, options) => {{
   allCwdSet = new Set(cwds);
   repoGroupByName = {json.dumps(by_name)};
   await refreshRepoRoots(cwds);
-  const rows = computeRepoRows(cwds.map((cwd) => ({{ cwd, git_branch: "main" }})));
+  if ({json.dumps(later)}) {{
+    Object.assign(answers, {json.dumps(later)});
+    now += 60 * 1000;
+    await refreshRepoRoots(cwds); // too early to ask again
+    now += 5 * 60 * 1000;
+    await refreshRepoRoots(cwds);
+  }}
+  const rows = computeRepoRows(cwds.map((cwd) => ({{ cwd, git_branch: {json.dumps(branch)} }})));
   console.log(JSON.stringify({{
-    requests, rows: rows.map((r) => [r.key, r.name, r.turns]).sort(),
+    requests, branches: rows.map((r) => r.branchList.map((b) => [b.name, b.turns])), rows: rows.map((r) => [r.key, r.name, r.turns]).sort(),
   }}));
 }})();
 """
@@ -285,6 +309,28 @@ globalThis.fetch = async (url, options) => {{
             "/home/me/app/old-dir": None,
         })["rows"]
         self.assertEqual(rows, [["/home/me/app", "app", 2], ["/home/me/gone", "gone", 1]])
+
+    def test_nested_deleted_folders_reach_the_repo(self):
+        rows = self._rows({
+            "/repo": ["/repo", None], "/repo/src": None, "/repo/src/deep": None,
+            "/far/app": None, "/far/app/src": None, "/far/app/src/deep": None,
+        })["rows"]
+        self.assertEqual(rows, [["/far/app", "app", 3], ["/repo", "repo", 3]])
+
+    def test_branch_named_like_a_javascript_method(self):
+        for branch in ("constructor", "toString", "__proto__"):
+            with self.subTest(branch=branch):
+                result = self._rows({"/repo": ["/repo", None]}, branch=branch)
+                self.assertEqual(result["branches"], [[[branch, 1]]])
+
+    def test_only_missing_answers_are_asked_for_again(self):
+        result = self._rows(
+            {"/done": ["/done", "host/me/done"], "/new": [None, None], "/no-origin": ["/no-origin", None],
+             "/unmounted": None}, by_name=True,
+            later={"/new": ["/new", None], "/no-origin": ["/no-origin", "host/me/named"]})
+        self.assertEqual(result["requests"], [4, 3])
+        self.assertEqual(sorted(name for _, name, _ in result["rows"]),
+                         ["me/done", "me/named", "new", "unmounted"])
 
     def test_more_directories_than_one_request_allows(self):
         answers = {f"/r/{i:03}": [f"/r/{i:03}", None] for i in range(620)}

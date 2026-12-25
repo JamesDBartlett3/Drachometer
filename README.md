@@ -98,8 +98,8 @@ Sessions and Recent Turns list individual turns, so turns removed by [data reten
 - **Live refresh** — the dashboard auto-updates via SSE when the database changes (no manual reload needed); re-renders are debounced to at most one per 5-second window so active sessions don't make the visuals twitch
 - **Settings modal** — the hamburger menu opens a two-tab settings modal (Preferences with theme, usage-history retention, and repository grouping; Mesh Network for all mesh configuration); the "peers connected" pill opens the same modal on the Mesh tab
 - **Theme** — dark/light mode toggle in Preferences, plus a field to paste a [tweakcn](https://tweakcn.com/themes/community) theme link (or slug) for any community theme. A theme recolors the app around its primary color and overrides the Dark/Light toggle; chart colors are assigned in each visual's axis order (most-used tool, alphabetical model tiers, the waterfall's category order) starting with the primary, with the remaining datapoints colored by color-theory harmonies of it
-- **Mesh share string** — one-click copy of `<mesh-id> <lan-ip>:<port>`, which a peer can paste into their single "Join by mesh id" box (accepting the id, the address, or both)
-- **Listen interface selector** — choose which network interface/subnet the mesh listener binds to (all interfaces, loopback, or a detected NIC); changing it restarts the listener and keeps the advertised address (what peers and the share string use) consistent with the new interface
+- **Mesh share string** — one-click copy of `<mesh-id> <lan-ip>:<port>`, which a peer can paste into their single "Join by mesh id" box (with only the id, their machine looks for yours on its local subnets)
+- **Listen interface selector** — choose which network interface/subnet the mesh listener binds to (all interfaces, loopback, or a detected NIC); changing it restarts the listener and keeps the advertised address (what peers and the share string use) consistent with the new interface. A banner says so when nothing can reach the listener, for example because the chosen address is gone
 - **Release update notice** — the dashboard checks GitHub Releases and shows a banner when a newer semver release is available
 - **Info tooltips** — hover over any card's info icon for an explanation of how to read that visual
 - **Local timezone** — all dates and times display in your browser's timezone
@@ -368,7 +368,7 @@ When configured, the hook deletes `turns` and `tool_calls` rows older than the r
 - **Sessions** are counted by when they started if the selected range includes purged hours. A session you resume after all its turns were purged counts again.
 - Usage purged by version 0.0.5 or earlier is gone; those versions saved no totals.
 
-Each machine applies its own retention window. In a mesh the totals are shared, so machines with different windows still show the same numbers. Leave the setting empty (or set it to `0`) to keep everything — a retention value of `0` is treated as disabled, never as a zero-day window (which would delete all existing records), matching the mesh oplog retention's `0 = disabled` convention.
+Each machine applies its own retention window. In a mesh the totals are shared, so machines with different windows still show the same numbers. The environment variable takes precedence over `settings.json`. Leave the setting empty (or set it to `0`) to keep everything — a retention value of `0` is treated as disabled, never as a zero-day window (which would delete all existing records), matching the mesh oplog retention's `0 = disabled` convention.
 
 ## Mesh Replication (LAN/VM)
 
@@ -425,7 +425,7 @@ python "$HOME/.claude/hooks/drachometer/drachometer_mesh.py" new-machine-id
 - Every turn the hook writes also appends an immutable event to an append-only `oplog`, keyed by a **content hash** so applying the same event twice is a no-op.
 - Hourly totals are written only by the machine they describe and carry a revision number, so peers fetch just the rows that changed.
 - Nodes gossip over plain HTTP using **pull-based anti-entropy**: a node compares a fingerprint of the events it holds from each origin with its peers' and fetches only the events it is missing. No broker and no third-party dependencies.
-- Every gossip round, each node also re-announces itself to every peer it knows (a heartbeat) and, once a peer has been unreachable for a few rounds, rescans the subnet that peer used to be on. Together these recover a peer whose address changed (e.g. a VM's NAT subnet was regenerated) as long as at least one side can still reach the other.
+- Every gossip round, each node also re-announces itself to every peer it knows (a heartbeat) and, once a peer has been unreachable for a few rounds, rescans the subnet that peer used to be on. Together these recover a peer whose address changed (e.g. a VM's NAT subnet was regenerated) as long as at least one side can still reach the other. The address a node announces is worked out per peer and per round, and a peer's old address is dropped once that machine answers at a new one.
 - Because each Claude Code session runs on a single machine, `session_id` partitions writes by node, so merging is a conflict-free **union**. The rare case of the same turn re-logged is resolved last-writer-wins by timestamp.
 
 ### Enabling it (from the dashboard)
@@ -433,9 +433,9 @@ python "$HOME/.claude/hooks/drachometer/drachometer_mesh.py" new-machine-id
 Open the dashboard, click the **hamburger menu (☰)** to the left of the logo (this opens the Settings modal), and switch to the **Mesh Network** tab — or just click the "peers connected" pill when you already belong to a mesh. The Mesh tab:
 
 - **Scans all local subnets on every enabled NIC** for other Drachometer nodes. Nodes running *your* mesh are matched by id; nodes on other meshes are listed by address only.
-- **Join an existing mesh:** paste the mesh share string (`<mesh-id> <lan-ip>:<port>`) into the "Join by mesh id" box — the id, the address, or both, in one paste. Ask the mesh owner for theirs; it's one click to copy on their side. The id keeps separate meshes on the same LAN from merging; it is [not a secret](#threat-model).
+- **Join an existing mesh:** paste the mesh share string (`<mesh-id> <lan-ip>:<port>`) into the "Join by mesh id" box. Ask the mesh owner for theirs; it's one click to copy on their side. With only the id, this machine scans its local subnets until it finds a node of that mesh: at once, then after one minute, then at doubling intervals of up to an hour. A scan covers up to 4,096 addresses, starting with the network that has the default route. Nodes on other subnets, or listening on another port, need the address. The id keeps separate meshes on the same LAN from merging; it is [not a secret](#threat-model).
 - **Create a new mesh:** give it a name and a new mesh id like `home-a1b2c3d4` is generated.
-- **Listen interface:** choose which NIC/subnet accepts mesh connections (all interfaces, loopback only, or a detected address); applying a change restarts the listener and updates the advertised address to match.
+- **Listen interface:** choose which NIC/subnet accepts mesh connections (all interfaces, loopback only, or a detected address); applying a change restarts the listener and updates the advertised address to match. With "Loopback only" no other machine can fetch this one's usage, though it still fetches theirs. If the chosen address is no longer one of this machine's, or the port is taken, the dashboard shows a warning, and the node keeps trying to listen while it goes on fetching from its peers.
 - **Leave:** stop replicating. History is preserved and your node identity is kept for re-joining later.
 
 Only **one mesh can be joined at a time** — joining or creating a mesh automatically leaves the current one, even if it has no active peers.
@@ -462,7 +462,7 @@ python "$HOME/.claude/hooks/drachometer/drachometer_mesh.py" join home-a1b2c3d4 
 python "$HOME/.claude/hooks/drachometer/drachometer_mesh.py" leave           # leave the current mesh
 ```
 
-Options: `--mesh-port` (default `9874`), `--advertise HOST` (the address peers use to reach this node; auto-detected if omitted), and repeatable `--peer HOST:PORT` seeds. The mesh server starts automatically with the dashboard server.
+Options: `--mesh-port` (default `9874`), `--advertise HOST` (the address peers use to reach this node, kept as given even if it is not one of this machine's; detected automatically if omitted), and repeatable `--peer HOST:PORT` seeds. The mesh server starts automatically with the dashboard server.
 
 Joining a node that already has history is safe: its existing rows are **backfilled** into the oplog and replicate to peers, while peers' history flows back — so two independently-created clients converge to the union.
 

@@ -34,15 +34,14 @@ from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
-# Offline fallback pricing (USD per 1M tokens), kept in sync with
-# drachometer-pricing.json. Overlaid at import by the values from the pricing
-# file installed alongside this module so newly-logged models are priced from
-# the latest published rates.
+# Prices (USD per 1M tokens) for when drachometer-pricing.json is missing or
+# unreadable. That file is installed alongside this module, is updated weekly,
+# and replaces these at import.
 MODEL_TIER_PRICING: dict[str, dict[str, float]] = {
-    "fable":  {"input": 10.0, "output": 50.0, "cache_read": 1.0, "cache_create": 12.5},
+    "fable":  {"input": 8.0,  "output": 40.0, "cache_read": 0.8, "cache_create": 10.0},
     "opus":   {"input": 4.0,  "output": 20.0, "cache_read": 0.4, "cache_create": 5.0},
     "sonnet": {"input": 2.0,  "output": 10.0, "cache_read": 0.2, "cache_create": 2.5},
-    "haiku":  {"input": 1.0,  "output": 5.0,  "cache_read": 0.1, "cache_create": 1.25},
+    "haiku":  {"input": 0.5,  "output": 2.5,  "cache_read": 0.05, "cache_create": 0.625},
 }
 
 PRICING_KEYS = ("input", "output", "cache_read", "cache_create")
@@ -180,7 +179,7 @@ def load_pricing_overrides(path: Path | None = None) -> None:
     pricing_path = path or Path(__file__).resolve().parent / "drachometer-pricing.json"
     try:
         data = json.loads(pricing_path.read_text(encoding="utf-8"))
-        tiers = data.get("tiers", data)
+        tiers = data.get("tiers", data) if isinstance(data, dict) else None
         if not isinstance(tiers, dict):
             return
         for tier, prices in tiers.items():
@@ -324,7 +323,8 @@ PURGED_BEFORE_KEY = "compaction_watermark"
 
 def _read_json_object(path: Path) -> dict:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        # utf-8-sig: Windows PowerShell 5 saves UTF-8 files with a BOM.
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -973,20 +973,41 @@ def catch_up_with_transcripts(conn: sqlite3.Connection, machine_id: str, checked
     return total
 
 
-def _write_backup(path: Path) -> None:
-    """Copy ``path`` to ``<name>.bak``, never more readable than the original.
+def _copy_permissions(source: Path, target: Path) -> None:
+    """Make ``target`` exactly as accessible as ``source``, where possible."""
+    if os.name != "nt":
+        try:
+            os.chmod(target, stat.S_IMODE(source.stat().st_mode))
+        except OSError:
+            pass  # stays owner-only
+        return
+    # On Windows the mode is no more than a read-only flag; who may read the
+    # file is in its access-control list.
+    import ctypes
+    from ctypes import wintypes
+    advapi32, acl = ctypes.WinDLL("advapi32"), 4  # DACL_SECURITY_INFORMATION
+    size = wintypes.DWORD()
+    advapi32.GetFileSecurityW(str(source), acl, None, 0, ctypes.byref(size))
+    descriptor = ctypes.create_string_buffer(size.value)
+    if advapi32.GetFileSecurityW(str(source), acl, descriptor, size, ctypes.byref(size)):
+        advapi32.SetFileSecurityW(str(target), acl, descriptor)
 
-    settings.json can hold API keys, so the copy starts out owner-only
-    (mkstemp) and then takes the original's mode.
+
+def _replace_file(path: Path, content: bytes, permissions_of: Path) -> None:
+    """Atomically put ``content`` at ``path``.
+
+    settings.json can hold API keys, so the temporary file starts out
+    owner-only (mkstemp) and gets the final permissions before any content.
     """
-    previous = path.read_bytes()
-    mode = stat.S_IMODE(path.stat().st_mode)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".bak.", suffix=".tmp")
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as fh:
-            fh.write(previous)
-        os.chmod(tmp_name, mode)
-        os.replace(tmp_name, str(path) + ".bak")
+            if permissions_of.exists():
+                _copy_permissions(permissions_of, Path(tmp_name))
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
     except BaseException:
         try:
             os.unlink(tmp_name)
@@ -995,7 +1016,7 @@ def _write_backup(path: Path) -> None:
         raise
 
 
-def write_json_atomic(path: Path, payload) -> None:
+def write_json_atomic(path: Path, payload, backup: bool = True) -> None:
     """Atomically (re)write a JSON config file, snapshotting the old version.
 
     settings.json is read-modify-written by several tools (this app, Claude
@@ -1011,21 +1032,12 @@ def write_json_atomic(path: Path, payload) -> None:
     wins, prior content recoverable from ``<name>.bak``); true mutual
     exclusion would require every writer -- including Claude Code -- to lock.
     """
-    text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
+    content = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    # Follow a symlink (dotfile managers use them) instead of replacing it.
+    target = Path(os.path.realpath(path))
+    if backup:
         try:
-            _write_backup(path)
+            _replace_file(Path(f"{path}.bak"), target.read_bytes(), permissions_of=target)
         except OSError:
             pass  # snapshot is best-effort recovery aid, not the fix itself
-        os.replace(tmp_name, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    _replace_file(target, content, permissions_of=target)

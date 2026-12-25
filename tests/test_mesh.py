@@ -406,28 +406,26 @@ class TestEventIdentity(MeshTestBase):
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
         conn.close()
 
-    def test_projection_failure_keeps_oplog_insert_and_skips_projection(self):
-        dst = self.tmp / "dst.db"
-        conn = sqlite3.connect(dst)
-        conn.executescript(BASE_SCHEMA)
-        mesh.ensure_schema(conn)
-        original = mesh._project_turn
+    def test_counts_must_be_whole_numbers(self):
+        # SQLite would store the text, and the dashboard would add it up.
+        with mesh._db() as conn:
+            conn.executescript(BASE_SCHEMA)
+            mesh.ensure_schema(conn)
+            for bad in ("<img src=x onerror=alert(1)>", "5", -1, 1.5, True, None, 2 ** 53):
+                for field in ("input_tokens", "cache_creation_tokens", "session_start"):
+                    with self.subTest(field=field, bad=bad):
+                        self.assertFalse(mesh.apply_event(conn, self._turn_event(**{field: bad})))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM oplog").fetchone()[0], 0)
 
-        def boom(conn, p):
-            raise RuntimeError("projection exploded")
-
-        mesh._project_turn = boom
-        try:
-            applied = mesh.apply_event(conn, self._turn_event())
-        finally:
-            mesh._project_turn = original
-        conn.commit()
-        self.assertFalse(applied)
-        # The event stays in the oplog (never re-fetched); only the
-        # turns projection was skipped.
-        self.assertEqual(conn.execute("SELECT COUNT(*) FROM oplog").fetchone()[0], 1)
-        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
-        conn.close()
+    def test_clock_that_does_not_fit_the_database_is_rejected(self):
+        with mesh._db() as conn:
+            conn.executescript(BASE_SCHEMA)
+            mesh.ensure_schema(conn)
+            # The largest one would fit, but not our own next event after it.
+            for bad in (2 ** 63, 2 ** 63 - 1, float("inf"), float("nan"), -1):
+                with self.subTest(lamport=bad):
+                    self.assertFalse(mesh.apply_event(conn, {**self._turn_event(), "lamport": bad}))
+            self.assertTrue(mesh.apply_event(conn, self._turn_event()))
 
     def test_peer_registry_rejects_invalid_advertise_addresses(self):
         registry = mesh._PeerRegistry({"peers": []})
@@ -725,6 +723,71 @@ class TestSyncAfterPurge(MeshTestBase):
         self._pull(db_b, "nodeB", peer_a)
         self.assertEqual(turn_sessions(db_b), {"new"})
 
+    def test_history_purged_while_syncing_is_not_pulled_back(self):
+        db_a, peer_a = self._node("nodeA")
+        db_b, _ = self._node("nodeB")
+        self._turn(db_a, "nodeA", "old", days_ago=40)
+        self._turn(db_a, "nodeA", "new", days_ago=0)
+        orig = mesh._post_json
+        self.addCleanup(setattr, mesh, "_post_json", orig)
+
+        def purge_first(*args, **kwargs):
+            with mesh._db(db_b) as conn:
+                hook.purge_old_records(conn, 30)
+            return orig(*args, **kwargs)
+
+        mesh._post_json = purge_first
+        self._pull(db_b, "nodeB", peer_a)
+        self.assertEqual(turn_sessions(db_b), {"new"})
+        self.assertEqual(event_count(db_b), 1)
+
+    def test_event_that_could_not_be_stored_is_asked_for_again(self):
+        db_a, peer_a = self._node("nodeA")
+        db_b, _ = self._node("nodeB")
+        for session in ("fails", "works"):
+            self._turn(db_a, "nodeA", session, days_ago=0)
+        orig = mesh._project_turn
+        self.addCleanup(setattr, mesh, "_project_turn", orig)
+
+        def failing(conn, p):
+            orig(conn, p)
+            if p["session_id"] == "fails":
+                raise sqlite3.OperationalError("disk I/O error")
+            return True
+
+        mesh._project_turn = failing
+        for _ in range(2):  # the second time there is nothing else to pull
+            self._pull(db_b, "nodeB", peer_a)
+            self.assertEqual(turn_sessions(db_b), {"works"})
+            self.assertEqual(event_count(db_b), 1)
+        mesh._project_turn = orig
+        self.assertEqual(self._pull(db_b, "nodeB", peer_a), 1)
+        self.assertEqual(turn_sessions(db_b), {"fails", "works"})
+
+    def test_fingerprints_follow_every_change(self):
+        db, _ = self._node("nodeA")
+
+        def check(sessions):
+            with mesh._db(db) as conn:
+                held = mesh.origin_fingerprints(conn)
+                self.assertEqual(held, mesh.origin_fingerprints(conn))
+                mesh._FINGERPRINTS.clear()
+                self.assertEqual(held, mesh.origin_fingerprints(conn))
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM oplog").fetchone()[0], sessions)
+            return held.get("nodeA")
+
+        seen = [check(0)]
+        self._turn(db, "nodeA", "old", days_ago=40)
+        seen.append(check(1))
+        # Everything is purged and one event added: same count, row and clock.
+        with mesh._db(db) as conn:
+            hook.purge_old_records(conn, 30)
+        self._turn(db, "nodeA", "new", days_ago=0)
+        seen.append(check(1))
+        self._turn(db, "nodeA", "newer", days_ago=0)
+        seen.append(check(2))
+        self.assertEqual(len(set(seen)), 4)
+
     def test_settled_peers_do_not_refetch_event_ids_every_round(self):
         db_a, peer_a = self._node("nodeA")
         db_b, _ = self._node("nodeB")
@@ -1014,6 +1077,21 @@ class TestSubnetDiscovery(MeshTestBase):
         hosts = mesh._hosts_for_subnets(["10.0.0.0/24"], cap=5)
         self.assertEqual(len(hosts), 5)
         self.assertEqual(hosts[0], "10.0.0.1")
+
+    def test_scan_reaches_the_real_network_despite_large_virtual_ones(self):
+        self.addCleanup(setattr, mesh, "detect_lan_ip", mesh.detect_lan_ip)
+        mesh.detect_lan_ip = lambda *args: "10.20.30.40"
+        subnets = ["172.20.0.0/20", "192.168.56.0/24", "10.20.30.0/24", "nonsense"]
+        hosts = mesh._hosts_for_subnets(subnets, cap=600)
+        self.assertEqual(len(hosts), 600)
+        self.assertEqual(hosts[0], "10.20.30.1")
+        for prefix, count in (("10.20.30.", 254), ("192.168.56.", 254), ("172.20.", 92)):
+            self.assertEqual(sum(h.startswith(prefix) for h in hosts), count)
+        # A network larger than the cap is scanned around this machine.
+        hosts = mesh._hosts_for_subnets(["10.20.0.0/16"], cap=600)
+        self.assertEqual((len(hosts), hosts[0], hosts[-1]), (600, "10.20.28.252", "10.20.31.83"))
+        mesh.detect_lan_ip = lambda *args: "10.20.0.7"
+        self.assertEqual(mesh._hosts_for_subnets(["10.20.0.0/16"], cap=600)[0], "10.20.0.1")
 
     def test_netmask_to_prefix_accepts_hex_dotted_and_bare(self):
         self.assertEqual(mesh._netmask_to_prefix("0xffffff00"), 24)
@@ -1479,6 +1557,205 @@ class TestSetListenHost(MeshTestBase):
         self.assertEqual(cfg["advertise_host"], self.STALE)
 
 
+class TestReachability(MeshTestBase):
+    """A machine must find its peers, tell each an address that works, and say
+    so when nobody can reach it."""
+
+    MESH_ID = "home-abcd1234"
+    GONE = "203.0.113.9"  # TEST-NET: never an address of this machine
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(mesh.stop_mesh)
+        with mesh._db() as conn:
+            conn.executescript(BASE_SCHEMA)
+
+    def _patch(self, name, value):
+        self.addCleanup(setattr, mesh, name, getattr(mesh, name))
+        setattr(mesh, name, value)
+
+    def _free_port(self) -> int:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    def _config(self, **extra) -> dict:
+        cfg = mesh.normalize_config({
+            "enabled": True, "mesh_id": self.MESH_ID, "listen_host": "127.0.0.1",
+            "node_id": common.machine_identity()["machine_id"], "max_retries": 0,
+            "listen_port": self._free_port(), "sync_interval_seconds": 1, **extra})
+        mesh.save_config(cfg)
+        return cfg
+
+    def _wait_for(self, condition, what: str):
+        deadline = time.monotonic() + 20
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, f"timed out waiting for {what}")
+            time.sleep(0.05)
+
+    # -- the address given to peers
+
+    def test_address_given_to_a_peer(self):
+        self._patch("detect_lan_ip", lambda towards="": {"10.0.0.7": "10.0.0.2"}.get(
+            towards, "127.0.0.1" if towards == "127.0.0.1" else "192.168.1.2"))
+        self._patch("_is_local_address", lambda ip: ip != self.GONE)
+        lan, other, same_host = "192.168.1.9:9874", "10.0.0.7:9874", "127.0.0.1:9875"
+        for cfg, peer, expected in (
+            ({}, None, "192.168.1.2:9874"),
+            ({}, lan, "192.168.1.2:9874"),
+            ({}, other, "10.0.0.2:9874"),                       # our address on its network
+            ({"advertise_host": self.GONE}, lan, "192.168.1.2:9874"),  # from another network
+            ({"advertise_host": self.GONE, "advertise_fixed": True}, lan, f"{self.GONE}:9874"),
+            ({"advertise_host": "desk.local"}, lan, "desk.local:9874"),
+            ({"listen_host": "192.168.1.3"}, other, "192.168.1.3:9874"),
+            ({"listen_host": self.GONE, "advertise_host": self.GONE}, lan, None),
+            ({"listen_host": "127.0.0.1", "advertise_host": "127.0.0.1"}, lan, None),
+            ({"listen_host": "127.0.0.1", "advertise_host": "desk.local"}, lan, None),
+            ({"listen_host": "127.0.0.1"}, None, None),
+            ({"listen_host": "127.0.0.1"}, same_host, "127.0.0.1:9874"),
+            ({"advertise_host": "localhost"}, lan, None),
+            ({}, same_host, "127.0.0.1:9874"),
+        ):
+            with self.subTest(cfg=cfg, peer=peer):
+                self.assertEqual(mesh._own_address(cfg, peer), expected)
+
+    def test_loopback_only_gives_peers_no_address(self):
+        sent = {}
+        self._patch("_post_json", lambda peer, path, body, timeout=0: sent.update({peer: body}))
+        cfg = self._config(advertise_host="127.0.0.1", peers=["192.168.1.9:9874"])
+        mesh._announce(cfg, mesh._PeerRegistry(cfg))
+        self.assertIsNone(sent["192.168.1.9:9874"]["advertise"])
+        self.assertIsNone(mesh.runtime_status()["advertise"])
+
+    def test_peer_accepts_an_announcement_without_an_address(self):
+        cfg = self._config()
+        self.assertTrue(mesh.start_mesh("test"))
+        answer = mesh._post_json(f"127.0.0.1:{cfg['listen_port']}", "/mesh/announce",
+                                 {"mesh_id": self.MESH_ID, "node_id": "other", "advertise": None})
+        self.assertEqual(answer, {"ok": True})
+        self.assertEqual(mesh.load_config()["peers"], [])
+
+    # -- listening
+
+    def test_missing_listen_address_is_reported(self):
+        self._config(listen_host=self.GONE)
+        self.assertFalse(mesh.start_mesh("test"))
+        status = mesh.runtime_status()
+        self.assertFalse(status["running"])
+        self.assertEqual(status["listen_problem"]["reason"], "address_gone")
+        self.assertEqual(status["listen_problem"]["host"], self.GONE)
+        self.assertTrue(mesh.stop_mesh())
+        self.assertIsNone(mesh.runtime_status()["listen_problem"])
+
+    def test_listen_address_that_disappears_later_is_reported(self):
+        self._config()
+        self.assertTrue(mesh.start_mesh("test"))
+        self.assertIsNone(mesh.runtime_status()["listen_problem"])
+        self._patch("_is_local_address", lambda ip: False)
+        self.assertEqual(mesh.runtime_status()["listen_problem"]["reason"], "address_gone")
+
+    def test_occupied_port_is_reported_and_taken_once_free(self):
+        cfg = self._config()
+        other = socket.socket()
+        self.addCleanup(other.close)
+        other.bind(("127.0.0.1", cfg["listen_port"]))
+        other.listen()
+        self.assertFalse(mesh.start_mesh("test"))
+        self.assertEqual(mesh.runtime_status()["listen_problem"]["reason"], "port_in_use")
+        other.close()
+        self._wait_for(lambda: mesh.runtime_status()["running"], "the port")
+        self.assertIsNone(mesh.runtime_status()["listen_problem"])
+        self.assertIsNotNone(mesh.probe_node("127.0.0.1", cfg["listen_port"], 5, self.MESH_ID))
+
+    # -- finding peers
+
+    def test_joining_with_only_the_mesh_id_finds_peers_and_syncs(self):
+        port = self._free_port()
+        peer_db = self.tmp / "peer.db"
+        seed_db(peer_db, "nodeA", ["sess-a"])
+        cfg = {"enabled": True, "mesh_id": self.MESH_ID, "node_id": "nodeA", "peers": []}
+        peers_of_a = mesh._PeerRegistry(cfg)
+        peers_of_a._save = lambda: None  # the config file here is the joining machine's
+        server = mesh._ThreadingHTTPServer(
+            ("127.0.0.2", port), mesh._make_mesh_handler(cfg, peers_of_a, "test", peer_db))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self._patch("list_local_subnets", lambda: ["127.0.0.0/30"])
+        self._patch("DISCOVERY_TIMEOUT", 5)
+
+        mesh.save_config({"listen_host": "127.0.0.1", "sync_interval_seconds": 1})
+        mesh.join_mesh(self.MESH_ID, port)
+        self.assertTrue(mesh.runtime_status()["searching_for_peers"])
+        self.assertTrue(mesh.start_mesh("test"))
+        self._wait_for(lambda: turn_sessions(mesh.DB_PATH) == {"sess-a"}, "the peer's usage")
+        self.assertEqual(mesh.load_config()["peers"], [f"127.0.0.2:{port}"])
+        self.assertFalse(mesh.runtime_status()["searching_for_peers"])
+        # The peer had no address of ours either; it learned one from us.
+        self._wait_for(lambda: peers_of_a.all() == [f"127.0.0.1:{port}"], "the announcement")
+
+    def test_only_a_join_without_an_address_searches(self):
+        scans = []
+        self._patch("discover_meshes", lambda **kw: scans.append(kw) or {"meshes": []})
+        self._patch("PEER_SEARCH_SECONDS", 1000)
+        self._patch("_announce", lambda *args: None)
+        rounds = threading.Semaphore(0)
+        self._patch("sync_round", lambda *args: rounds.release())
+        for start, expected in (
+            (lambda: mesh.enable_new_mesh("home"), 0),
+            (lambda: mesh.join_mesh("lab-abcd1234", peers=["192.168.1.9:9874"]), 0),
+            (lambda: mesh.join_mesh("den-abcd1234"), 1),  # once, then it waits
+        ):
+            start()
+            self._config(**{k: v for k, v in mesh.load_config().items()
+                            if k in ("mesh_id", "peers", "find_peers")})
+            mesh.start_mesh("test")
+            for _ in range(2):
+                self.assertTrue(rounds.acquire(timeout=20))
+            mesh.stop_mesh()
+            self.assertEqual(len(scans), expected)
+
+    def test_another_meshs_peers_are_not_carried_over(self):
+        mesh.join_mesh("lab-abcd1234", peers=["192.168.1.9:9874"])
+        mesh.join_mesh("den-abcd1234", peers=["192.168.1.8:9874"])
+        self.assertEqual(mesh.load_config()["peers"], ["192.168.1.8:9874"])
+
+    def test_machine_from_an_early_release_is_recognized(self):
+        # It has to be found to be named in the version warning.
+        self._patch("_get_json", lambda *a, **kw: {"ok": True, "mesh_id": self.MESH_ID})
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            sock.listen()
+            port = sock.getsockname()[1]
+            self.assertTrue(mesh.probe_discovery("127.0.0.1", port, 5, self.MESH_ID)["mesh_id_match"])
+            self.assertFalse(mesh.probe_discovery("127.0.0.1", port, 5, "x-00000000")["mesh_id_match"])
+
+    # -- remembered peers
+
+    def test_old_address_of_a_machine_that_moved_is_forgotten(self):
+        cfg = self._config(peers=["192.168.1.9:9874", "desk.local:9874", "192.168.1.7:9874"])
+        registry = mesh._PeerRegistry(cfg)
+        registry.note_active({"192.168.1.9:9874": "desk", "desk.local:9874": "desk",
+                              "192.168.1.7:9874": "laptop"})
+        self.assertEqual(len(registry.all()), 3)
+        # After a restart the desktop answers elsewhere; the laptop is just off.
+        registry = mesh._PeerRegistry(mesh.load_config())
+        registry.add("192.168.1.50:9874")
+        registry.note_active({"192.168.1.50:9874": "desk"})
+        expected = ["192.168.1.50:9874", "192.168.1.7:9874", "desk.local:9874"]
+        self.assertEqual(registry.all(), expected)
+        self.assertEqual(mesh.load_config()["peers"], expected)
+
+    def test_a_sync_that_ends_late_does_not_undo_leaving(self):
+        registry = mesh._PeerRegistry(self._config(peers=["192.168.1.9:9874"]))
+        mesh.leave_mesh()
+        left = mesh.load_config()
+        registry.add("192.168.1.8:9874")
+        registry.note_active({"192.168.1.8:9874": "desk"})
+        self.assertEqual(mesh.load_config(), left)
+        self.assertFalse(left["enabled"])
+
+
 class TestSelfTest(MeshTestBase):
     """The mesh self-test simulation must pass inside the test suite too."""
 
@@ -1495,9 +1772,13 @@ class TestSelfTest(MeshTestBase):
         self.assertEqual(report["passed"], report["total"])
 
     def test_self_test_restores_module_globals(self):
-        before = (mesh.DB_PATH, mesh.LOG_PATH)
+        mesh.save_config({"enabled": True, "mesh_id": "home-abcd1234", "node_id": "real",
+                          "peers": ["192.168.1.9:9874"]})
+        config = mesh.CONFIG_PATH.read_bytes()
+        before = (mesh.DB_PATH, mesh.LOG_PATH, mesh.CONFIG_PATH)
         mesh.run_self_test()
-        self.assertEqual((mesh.DB_PATH, mesh.LOG_PATH), before)
+        self.assertEqual((mesh.DB_PATH, mesh.LOG_PATH, mesh.CONFIG_PATH), before)
+        self.assertEqual(mesh.CONFIG_PATH.read_bytes(), config)
         # And it must not have created anything in the real ~/.claude dir.
         self.assertFalse(mesh.DB_PATH.exists())
 

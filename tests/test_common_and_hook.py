@@ -11,11 +11,13 @@ import json
 import os
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -269,6 +271,42 @@ class PurgeOldRecordsTest(unittest.TestCase):
             conn.close()
 
 
+    def test_window_longer_than_the_calendar_deletes_nothing(self):
+        conn = self._seeded_conn()
+        try:
+            hook.purge_old_records(conn, 99_999_999)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 2)
+        finally:
+            conn.close()
+
+    def test_which_setting_decides_the_window(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        settings = Path(tmp.name) / "settings.json"
+        self.addCleanup(setattr, hook, "SETTINGS_PATH", hook.SETTINGS_PATH)
+        hook.SETTINGS_PATH = settings
+        # PowerShell 5 saves UTF-8 with a byte order mark.
+        settings.write_text('{"token_usage_retention_days": 30}', encoding="utf-8-sig")
+        for env, expected in ((None, 30), ("", 30), ("soon", 30), ("7", 7), ("0", None)):
+            with self.subTest(env=env), mock.patch.dict(os.environ):
+                os.environ.pop("TOKEN_USAGE_RETENTION_DAYS", None)
+                if env is not None:
+                    os.environ["TOKEN_USAGE_RETENTION_DAYS"] = env
+                self.assertEqual(hook.get_retention_days(), expected)
+
+
+class PricingFileTest(unittest.TestCase):
+    def test_unusable_file_keeps_the_built_in_prices(self):
+        before = json.dumps(common.MODEL_TIER_PRICING)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pricing.json"
+            for text in ("[]", "null", "3", '"text"', "{", '{"tiers": []}', '{"tiers": {"opus": 1}}'):
+                with self.subTest(text=text):
+                    path.write_text(text, encoding="utf-8")
+                    common.load_pricing_overrides(path)
+                    self.assertEqual(json.dumps(common.MODEL_TIER_PRICING), before)
+
+
 class SettingsBackupTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -295,6 +333,40 @@ class SettingsBackupTest(unittest.TestCase):
         self.backup.chmod(0o644)
         common.write_json_atomic(self.settings, {})
         self.assertEqual(stat.S_IMODE(self.backup.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.settings.stat().st_mode), 0o600)
+
+    @unittest.skipUnless(os.name == "nt", "Windows access-control lists")
+    def test_access_control_list_is_kept(self):
+        def access(path: Path) -> str:
+            shown = subprocess.run(["icacls", str(path)], capture_output=True, text=True, check=True)
+            return " ".join(shown.stdout.replace(str(path), "").split("\n\n")[0].split())
+
+        self.settings.write_text("{}", encoding="utf-8")
+        inherited = access(self.settings)
+        me = subprocess.run(["whoami"], capture_output=True, text=True, check=True).stdout.strip()
+        subprocess.run(["icacls", str(self.settings), "/inheritance:r", "/grant:r", f"{me}:F"],
+                       capture_output=True, check=True)
+        restricted = access(self.settings)
+        self.assertNotEqual(restricted, inherited)
+        common.write_json_atomic(self.settings, {"a": 1})
+        self.assertEqual(access(self.settings), restricted)
+        self.assertEqual(access(self.backup), restricted)
+
+    def test_symlink_is_followed_not_replaced(self):
+        # Dotfile managers keep the real file elsewhere.
+        dotfiles = Path(self._tmp.name) / "dotfiles"
+        dotfiles.mkdir()
+        real = dotfiles / "claude-settings.json"
+        real.write_text('{"a": 1}', encoding="utf-8")
+        try:
+            self.settings.symlink_to(real)
+        except OSError as exc:
+            self.skipTest(f"cannot create symlinks: {exc}")
+        common.write_json_atomic(self.settings, {"a": 2})
+        self.assertTrue(self.settings.is_symlink())
+        self.assertEqual(json.loads(real.read_text(encoding="utf-8")), {"a": 2})
+        self.assertEqual(json.loads(self.backup.read_text(encoding="utf-8")), {"a": 1})
+        self.assertEqual([p.name for p in dotfiles.iterdir()], [real.name])
 
 
 class IncrementalTurnCountTest(unittest.TestCase):
@@ -351,6 +423,17 @@ class IncrementalTurnCountTest(unittest.TestCase):
         self.assertEqual(hook._count_user_messages(str(p)), 2)
         p.write_text(self._user_line("c") + "\n", encoding="utf-8")
         self.assertEqual(hook._count_user_messages(str(p)), 1)
+
+    def test_another_transcript_at_the_same_path_is_read_in_full(self):
+        for filler in ("", "x" * 2000):  # as long as the first one, and longer
+            with self.subTest(longer=bool(filler)):
+                p = self._write(self._user_line("a") + "\n" + self._user_line("b") + "\n")
+                self.assertEqual(hook._count_user_messages(str(p)), 2)
+                size = p.stat().st_size
+                text = self._user_line("other") + "\n"
+                p = self._write(text + " " * (size - len(text) - 1) + filler + "\n")
+                self.assertGreaterEqual(p.stat().st_size, size)
+                self.assertEqual(hook._count_user_messages(str(p)), 1)
 
     def test_derive_turn_id_uses_the_incremental_count(self):
         p = self._write(self._user_line("a") + "\n" + self._user_line("b") + "\n")

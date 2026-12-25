@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import hashlib
 import json
 import os
 import sqlite3
@@ -96,12 +97,13 @@ def parse_retention_days(value: object) -> int | None:
 
 
 def get_retention_days() -> int | None:
-    env_days = parse_retention_days(os.getenv("TOKEN_USAGE_RETENTION_DAYS"))
-    if env_days is not None:
-        return env_days
+    from_env = (os.getenv("TOKEN_USAGE_RETENTION_DAYS") or "").strip()
+    if from_env.lstrip("-").isdecimal():
+        return parse_retention_days(from_env)  # an explicit 0 keeps everything
     try:
         if SETTINGS_PATH.exists():
-            settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+            # utf-8-sig: Windows PowerShell 5 saves UTF-8 files with a BOM.
+            settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8-sig"))
             return parse_retention_days(settings.get("token_usage_retention_days"))
     except Exception:
         pass
@@ -115,7 +117,10 @@ def purge_old_records(conn: sqlite3.Connection, retention_days: int) -> None:
         return
     # Whole UTC hours only, so an hour's detail is either complete or replaced
     # by its total. "2026-12-24T21:" sorts just before every timestamp in 21:xx.
-    oldest = datetime.now(timezone.utc) - timedelta(days=retention_days)
+    try:
+        oldest = datetime.now(timezone.utc) - timedelta(days=retention_days)
+    except OverflowError:
+        return  # further back than dates go, so nothing is that old
     cutoff = common.hour_of(oldest.isoformat()) + ":"
     if conn.execute("SELECT 1 FROM turns WHERE recorded_at < ? LIMIT 1", (cutoff,)).fetchone():
         common.save_totals_before_purge(conn, cutoff)
@@ -184,6 +189,14 @@ def _save_turn_state(state: dict) -> None:
             pass
 
 
+def _mark_before(fh, offset: int) -> str:
+    """Hash of the last bytes before ``offset``. Transcript lines carry unique
+    ids and times, so two different files do not share it."""
+    start = max(0, offset - 512)
+    fh.seek(start)
+    return hashlib.sha256(fh.read(offset - start)).hexdigest()
+
+
 def _count_user_messages(transcript: str) -> int | None:
     """Count user messages in a transcript, incrementally.
 
@@ -192,8 +205,10 @@ def _count_user_messages(transcript: str) -> int | None:
     stall on long agentic sessions. Persists (byte offset, count) per
     transcript path, so when the file has only grown (the normal case) only
     the appended tail is parsed; truncation/rotation falls back to a full
-    parse. Counting rules are identical to common.read_transcript's so the
-    turn-N ids stay consistent between PostToolUse and Stop.
+    parse. The hash of the bytes before the offset tells a file that has grown
+    from another one put in its place. Counting rules are identical to
+    common.read_transcript's so the turn-N ids stay consistent between
+    PostToolUse and Stop.
     """
     p = Path(transcript)
     try:
@@ -208,19 +223,19 @@ def _count_user_messages(transcript: str) -> int | None:
         offset, count = 0, 0
     try:
         with p.open("rb") as fh:
+            if offset and _mark_before(fh, offset) != entry.get("mark"):
+                offset, count = 0, 0
             fh.seek(offset)
             tail = fh.read()
+            nl = tail.rfind(b"\n")
+            mark = _mark_before(fh, offset + nl + 1)
     except OSError as exc:
         hook_log("transcript read failed", level="warning", error=str(exc),
                  transcript=transcript)
         return None
     # Count complete lines only: the transcript is being written concurrently,
     # and a trailing partial line must be re-read (not skipped) next time.
-    nl = tail.rfind(b"\n")
-    if nl == -1:
-        complete, consumed = b"", 0  # nothing newline-terminated yet
-    else:
-        complete, consumed = tail[: nl + 1], nl + 1
+    complete, consumed = tail[: nl + 1], nl + 1  # both empty without a newline
     for line in complete.decode("utf-8", errors="replace").splitlines():
         line = line.strip()
         if not line or '"type"' not in line:
@@ -232,7 +247,7 @@ def _count_user_messages(transcript: str) -> int | None:
         if isinstance(obj, dict) and obj.get("type") == "user":
             count += 1
     if consumed or entry is None:
-        state[str(p)] = {"offset": offset + consumed, "count": count}
+        state[str(p)] = {"offset": offset + consumed, "count": count, "mark": mark}
         _save_turn_state(state)
     return count
 
