@@ -9,6 +9,7 @@ where it could read /drachometer.db and drive the loopback control API.
 Run with:  python -m unittest discover -s tests
 """
 
+import json
 import re
 import shutil
 import subprocess
@@ -68,6 +69,17 @@ console.log("ok");
         result = subprocess.run([node, "-e", script], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, f"hostile value rendered unescaped:\n{result.stderr}")
         self.assertIn("ok", result.stdout)
+
+    def test_numbers_are_accepted(self):
+        # Preferences pass the retention window as a JSON number; esc() used
+        # to throw on it and leave the modal stuck on "Loading...".
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        script = self._esc_source() + "\nconsole.log(JSON.stringify([esc(30), esc(null), esc('')]));"
+        result = subprocess.run([node, "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), ["30", "", ""])
 
 
 if __name__ == "__main__":

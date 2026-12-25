@@ -203,6 +203,22 @@ class PreferencesTest(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertNotIn("token_usage_retention_days", self._stored())
 
+    def test_unusable_settings_file_is_reported_and_left_alone(self):
+        for content in ('{"hooks": {},}', "[1, 2]", '"text"', "\u00e9".encode("latin-1")):
+            with self.subTest(content=content):
+                raw = content if isinstance(content, bytes) else content.encode("utf-8")
+                server.SETTINGS_PATH.write_bytes(raw)
+                result = self._write({"token_usage_retention_days": 30})
+                self.assertFalse(result["ok"])
+                self.assertIn("settings.json", result["error"])
+                self.assertEqual(server.SETTINGS_PATH.read_bytes(), raw)
+
+    def test_settings_file_with_a_byte_order_mark_works(self):
+        # Windows PowerShell 5 writes one by default.
+        server.SETTINGS_PATH.write_text('{"keep": 1}', encoding="utf-8-sig")
+        self.assertTrue(self._write({"token_usage_retention_days": 30})["ok"])
+        self.assertEqual(self._stored(), {"keep": 1, "token_usage_retention_days": 30})
+
     def test_write_is_atomic_and_snapshots_previous_settings(self):
         # Regression: settings.json used to be truncate-then-written, so a
         # crash mid-write lost the whole file (hooks, permissions, ...).

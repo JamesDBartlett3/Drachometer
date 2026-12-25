@@ -276,7 +276,8 @@ class Handler(SimpleHTTPRequestHandler):
     # where the hook already looks for it (token_usage_retention_days).
     def _read_preferences(self) -> dict:
         try:
-            settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+            # utf-8-sig: Windows PowerShell 5 saves UTF-8 files with a BOM.
+            settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError, ValueError):
             settings = {}
         if not isinstance(settings, dict):
@@ -309,11 +310,11 @@ class Handler(SimpleHTTPRequestHandler):
             updates["group_repos_by_name"] = bool(body.get("group_repos_by_name"))
         try:
             if SETTINGS_PATH.exists():
-                settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+                settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8-sig"))
             else:
                 settings = {}
             if not isinstance(settings, dict):
-                settings = {}
+                return {"ok": False, "error": "Not saved: settings.json is not a JSON object."}
             for key, value in updates.items():
                 if value is None:
                     settings.pop(key, None)
@@ -322,6 +323,8 @@ class Handler(SimpleHTTPRequestHandler):
             common.write_json_atomic(SETTINGS_PATH, settings)
         except OSError as exc:
             return {"ok": False, "error": str(exc)}
+        except ValueError as exc:  # malformed JSON or not UTF-8
+            return {"ok": False, "error": f"Not saved: settings.json is not valid JSON ({exc})."}
         return {"ok": True, **updates}
 
     # -- routing ------------------------------------------------------------ #
