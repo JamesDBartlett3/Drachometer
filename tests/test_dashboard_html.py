@@ -82,5 +82,79 @@ console.log("ok");
         self.assertEqual(json.loads(result.stdout), ["30", "", ""])
 
 
+@unittest.skipIf(shutil.which("node") is None, "node not available")
+class RepositoryRowsTest(unittest.TestCase):
+    """Runs the page's repository grouping under node against a fake server.
+    Usage may only be hidden when the server confirmed it is not a repo."""
+
+    def _rows(self, answers: dict, by_name: bool = False) -> dict:
+        start = HTML_SOURCE.index("function normPath(p)")
+        end = HTML_SOURCE.index("function renderRepoTable()")
+        script = f"""
+const costOf = () => 1;
+const answers = {json.dumps(answers)};  // cwd -> [root, name]; absent: unknown
+const requests = [];
+globalThis.fetch = async (url, options) => {{
+  const cwds = JSON.parse(options.body).cwds;
+  requests.push(cwds.length);
+  const roots = {{}}, names = {{}};
+  for (const c of cwds.slice(0, 500)) {{
+    if (!answers[c]) continue;
+    [roots[c], names[c]] = answers[c];
+  }}
+  return {{ ok: true, json: async () => ({{ ok: true, roots, names }}) }};
+}};
+{HTML_SOURCE[start:end]}
+(async () => {{
+  const cwds = Object.keys(answers);
+  allCwdSet = new Set(cwds);
+  repoGroupByName = {json.dumps(by_name)};
+  await refreshRepoRoots(cwds);
+  const rows = computeRepoRows(cwds.map((cwd) => ({{ cwd, git_branch: "main" }})));
+  console.log(JSON.stringify({{
+    requests, rows: rows.map((r) => [r.key, r.name, r.turns]).sort(),
+  }}));
+}})();
+"""
+        result = subprocess.run([shutil.which("node"), "-"], input=script,
+                                capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_only_confirmed_non_repos_are_hidden(self):
+        rows = self._rows({
+            "/work/app/src": ["/work/app", None],
+            "/work/notes": [None, None],
+            "/other-machine/proj": None,
+        })["rows"]
+        self.assertEqual(rows, [["/other-machine/proj", "proj", 1], ["/work/app", "app", 1]])
+
+    def test_deleted_folder_rolls_up_into_a_repo_but_not_into_a_non_repo(self):
+        rows = self._rows({
+            "/home/me": [None, None],
+            "/home/me/gone": None,
+            "/home/me/app": ["/home/me/app", None],
+            "/home/me/app/old-dir": None,
+        })["rows"]
+        self.assertEqual(rows, [["/home/me/app", "app", 2], ["/home/me/gone", "gone", 1]])
+
+    def test_more_directories_than_one_request_allows(self):
+        answers = {f"/r/{i:03}": [f"/r/{i:03}", None] for i in range(620)}
+        result = self._rows(answers)
+        self.assertEqual(result["requests"], [500, 120])
+        self.assertEqual(len(result["rows"]), 620)
+
+    def test_same_named_repos_in_different_projects_stay_separate(self):
+        rows = self._rows({
+            "/a/app": ["/a/app", "dev.azure.com/org/projA/app"],
+            "/a/clone": ["/a/clone", "dev.azure.com/org/projA/app"],
+            "/b/app": ["/b/app", "dev.azure.com/org/projB/app"],
+        }, by_name=True)["rows"]
+        self.assertEqual(rows, [
+            ["dev.azure.com/org/projA/app", "org/projA/app", 2],
+            ["dev.azure.com/org/projB/app", "org/projB/app", 1],
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()

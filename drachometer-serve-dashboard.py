@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from socketserver import ThreadingMixIn
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 PORT = 9873
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -55,9 +55,30 @@ _ALLOWED_ORIGINS = {f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"}
 # repo's subdirectories roll up into the repo. Only the server can ask git
 # (the dashboard is a browser page), so it exposes /api/repo-roots. Results
 # are cached for the life of the process: a directory's repo root essentially
-# never changes, and re-running git on every reload would be wasteful.
-_repo_root_cache: dict[str, str | None] = {}
+# never changes, and re-running git on every reload would be wasteful. Only
+# found roots are cached; a timeout, or a directory that later becomes a repo,
+# must not stick until the server restarts.
+_repo_root_cache: dict[str, str] = {}
 _repo_root_lock = threading.Lock()
+
+# "Could not check this directory", as opposed to None: "git says it is not in
+# a repository". The dashboard hides the latter, so mixing them up loses usage.
+UNRESOLVED = object()
+
+REPO_ROOTS_MAX = 500  # per request; REPO_ROOTS_BATCH in the dashboard matches
+
+
+def _run_git(cwd: str, *args: str) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(
+            ["git", "-C", cwd, *args],
+            # git prints UTF-8 whatever the Windows code page is.
+            capture_output=True, encoding="utf-8", errors="replace", timeout=5,
+            env={**os.environ, "LC_ALL": "C"},  # error text is matched below
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
 
 
 # UNC hosts that are this machine (WSL file systems), not the network.
@@ -74,27 +95,26 @@ def _is_network_path(path: str) -> bool:
     return normalized[2:].split("/", 1)[0].lower() not in _LOCAL_UNC_HOSTS
 
 
-def _resolve_repo_root(cwd: str) -> str | None:
-    """Return the git repository containing ``cwd``, or None if it is not
-    inside one (including nonexistent paths, e.g. directories on other mesh
-    nodes -- the dashboard falls back to its own grouping for those)."""
-    if _is_network_path(cwd):
+def _resolve_repo_root(cwd: str) -> object:
+    """Return the git repository containing ``cwd``, None if git confirms it
+    is not inside one, or UNRESOLVED if that cannot be determined here (deleted
+    directories, directories on other mesh nodes, network paths, git errors)."""
+    if _is_network_path(cwd) or not os.path.isdir(cwd):
+        return UNRESOLVED
+    proc = _run_git(cwd, "rev-parse", "--show-toplevel")
+    if proc is None:
+        return UNRESOLVED
+    if proc.returncode == 0:
+        return proc.stdout.strip() or UNRESOLVED
+    # Matched with the "(or any": a worktree whose main repository is gone
+    # says "not a git repository: <path>", and that usage should stay visible.
+    if "not a git repository (or any" in proc.stderr:
         return None
-    try:
-        proc = subprocess.run(
-            ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=5,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        return None
-    if proc.returncode != 0:
-        return None
-    return proc.stdout.strip() or None
+    return UNRESOLVED
 
 
 def _resolve_repo_roots(cwds: list) -> dict:
-    roots: dict[str, str | None] = {}
+    roots: dict[str, object] = {}
     uncached: list[str] = []
     with _repo_root_lock:
         for cwd in cwds:
@@ -106,28 +126,45 @@ def _resolve_repo_roots(cwds: list) -> dict:
         with ThreadPoolExecutor(max_workers=8) as pool:
             resolved = dict(zip(uncached, pool.map(_resolve_repo_root, uncached)))
         with _repo_root_lock:
-            _repo_root_cache.update(resolved)
+            _repo_root_cache.update({c: r for c, r in resolved.items() if isinstance(r, str)})
         roots.update(resolved)
     return roots
 
 
-# Full names (owner/repo, from the origin remote) resolve per repo *root*, so
-# every cwd inside the same repo shares one cached answer.
-_repo_name_cache: dict[str, str | None] = {}
+# Full names (host/owner/repo, from the origin remote) resolve per repo *root*,
+# so every cwd inside the same repo shares one cached answer.
+_repo_name_cache: dict[str, str] = {}
 _repo_name_lock = threading.Lock()
 
 
+def _azure_devops_segments(host: str, segments: list[str]) -> list[str]:
+    """``[org, project, repo]`` for any of Azure DevOps' clone URL forms, so
+    clones made over https, ssh, or the old visualstudio.com host match."""
+    if segments[:1] == ["v3"]:  # ssh: v3/org/project/repo
+        return segments[1:]
+    if host.endswith(".visualstudio.com"):
+        segments = [host.split(".")[0]] + [s for s in segments if s != "DefaultCollection"]
+    if "_git" in segments:
+        split = segments.index("_git")
+        owner, repo = segments[:split], segments[split + 1:]
+        if len(owner) == 1:  # the project's default repo: org/_git/repo
+            owner = owner + repo
+        return owner + repo
+    return segments
+
+
 def _repo_full_name_from_url(url: str | None) -> str | None:
-    """Extract ``owner/name`` from a git remote URL (https, ssh, or the
+    """Extract ``host/owner/name`` from a git remote URL (https, ssh, or the
     scp-like ``git@host:owner/name.git`` form). Returns None for anything that
     does not look like a hosted owner/name repository (local paths, bare
-    hosts, file remotes)."""
+    hosts, file remotes). The result is the grouping key, so it keeps the host
+    and every path level: shortening it would merge unrelated repositories."""
     if not url:
         return None
     url = url.strip()
-    scp = re.match(r"^[^/@:]+@[^:/]+:(?P<path>.+?)/?$", url)
+    scp = re.match(r"^[^/@:]+@(?P<host>[^:/]+):(?P<path>.+?)/?$", url)
     if scp:
-        path = scp.group("path")
+        host, path = scp.group("host"), scp.group("path")
     elif "://" in url:
         try:
             parsed = urlparse(url)
@@ -135,37 +172,34 @@ def _repo_full_name_from_url(url: str | None) -> str | None:
             return None
         if parsed.scheme == "file":  # a local mirror, not a hosted repo
             return None
-        path = parsed.path
+        host, path = parsed.hostname or "", parsed.path
     else:
         return None
-    segments = [seg for seg in path.split("/") if seg]
-    if len(segments) < 2:
+    host = host.lower()
+    segments = [unquote(seg) for seg in path.split("/") if seg]
+    if host in ("dev.azure.com", "ssh.dev.azure.com") or host.endswith(".visualstudio.com"):
+        segments = _azure_devops_segments(host, segments)
+        host = "dev.azure.com"
+    else:
+        segments = [seg for seg in segments if seg != "_git"]  # Azure DevOps Server
+    if not host or len(segments) < 2:
         return None
     repo = segments[-1]
     if repo.endswith(".git"):
         repo = repo[: -len(".git")]
     if not repo:
         return None
-    # Hosted git servers may nest (GitLab subgroups); the last two segments
-    # are always the owning namespace and the repository itself.
-    return f"{segments[-2]}/{repo}"
+    return "/".join([host, *segments[:-1], repo])
 
 
 def _resolve_repo_name(root: str) -> str | None:
-    """The repository's full name (e.g. ``owner/name``) from its origin
+    """The repository's full name (``host/owner/name``) from its origin
     remote, or None when the repo has no origin or its URL does not name a
     hosted repository."""
     if _is_network_path(root):
         return None
-    try:
-        proc = subprocess.run(
-            ["git", "-C", root, "remote", "get-url", "origin"],
-            capture_output=True, text=True, timeout=5,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        return None
-    if proc.returncode != 0:
+    proc = _run_git(root, "remote", "get-url", "origin")
+    if proc is None or proc.returncode != 0:
         return None
     return _repo_full_name_from_url(proc.stdout)
 
@@ -179,7 +213,7 @@ def _resolve_repo_names(roots_by_cwd: dict) -> dict:
         with ThreadPoolExecutor(max_workers=8) as pool:
             resolved = dict(zip(needed, pool.map(_resolve_repo_name, needed)))
         with _repo_name_lock:
-            _repo_name_cache.update(resolved)
+            _repo_name_cache.update({r: n for r, n in resolved.items() if n})
     return {
         cwd: _repo_name_cache.get(root) if root else None
         for cwd, root in roots_by_cwd.items()
@@ -484,8 +518,9 @@ class Handler(SimpleHTTPRequestHandler):
             if not isinstance(cwds, list):
                 self._send_json({"ok": False, "error": "cwds must be a list"}, status=400)
                 return
-            valid = [c for c in cwds if isinstance(c, str) and c][:500]
-            roots = _resolve_repo_roots(valid)
+            valid = [c for c in cwds if isinstance(c, str) and c][:REPO_ROOTS_MAX]
+            # Directories that could not be checked are left out of the answer.
+            roots = {c: r for c, r in _resolve_repo_roots(valid).items() if r is not UNRESOLVED}
             self._send_json({"ok": True, "roots": roots, "names": _resolve_repo_names(roots)})
             return
 

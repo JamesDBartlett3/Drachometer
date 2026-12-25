@@ -4,6 +4,7 @@ of the Repositories tab's group-by-repo-root behavior)."""
 
 import email.message
 import importlib.util
+import io
 import json
 import shutil
 import subprocess
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -59,19 +61,63 @@ class ResolveRepoRootTest(unittest.TestCase):
             self.skipTest("temp directory sits inside a git repository")
         self.assertIsNone(server._resolve_repo_root(str(plain)))
 
-    def test_nonexistent_path_returns_none(self):
-        # Mesh-replicated turns carry cwds from other machines; git cannot
-        # resolve those locally and the dashboard falls back to path grouping.
-        self.assertIsNone(
-            server._resolve_repo_root(str(self.tmp / "does" / "not" / "exist"))
+    def test_nonexistent_path_is_unresolved_not_a_non_repo(self):
+        # Mesh-replicated turns carry cwds from other machines. "Cannot check"
+        # must stay distinct from "not a repo", which hides the usage.
+        self.assertIs(
+            server._resolve_repo_root(str(self.tmp / "does" / "not" / "exist")),
+            server.UNRESOLVED,
         )
+
+    def test_failed_or_slow_git_is_unresolved_and_not_cached(self):
+        repo = self.tmp / "repo"
+        self._init_repo(repo)
+        timeout = subprocess.TimeoutExpired("git", 5)
+        with mock.patch.object(server.subprocess, "run", side_effect=timeout):
+            self.assertIs(server._resolve_repo_roots([str(repo)])[str(repo)], server.UNRESOLVED)
+        # The next page load gets a fresh answer without a server restart.
+        self.assertEqual(
+            Path(server._resolve_repo_roots([str(repo)])[str(repo)]).resolve(), repo.resolve())
+
+    def test_directory_that_becomes_a_repo_is_noticed(self):
+        plain = self.tmp / "later"
+        plain.mkdir()
+        if server._resolve_repo_roots([str(plain)])[str(plain)] is not None:
+            self.skipTest("temp directory sits inside a git repository")
+        subprocess.run(["git", "init", "-q", str(plain)], check=True)
+        self.assertIsInstance(server._resolve_repo_roots([str(plain)])[str(plain)], str)
+
+    def test_non_ascii_paths_resolve(self):
+        # UTF-8 for the first name is undecodable in Windows' cp1252, which
+        # used to fail the request for every repository, not just this one.
+        for name in ("\u00c1lvaro", "Jos\u00e9"):
+            with self.subTest(name=ascii(name)):
+                repo = self.tmp / name
+                self._init_repo(repo)
+                root = server._resolve_repo_root(str(repo))
+                self.assertEqual(Path(root).resolve(), repo.resolve())
+
+    def test_network_paths_never_reach_git_or_the_filesystem(self):
+        # cwds can come from mesh peers; touching a UNC path makes Windows
+        # connect to that host and may offer the user's credentials.
+        touched = AssertionError("network path was touched")
+        with mock.patch.object(server.subprocess, "run", side_effect=touched), \
+                mock.patch.object(server.os.path, "isdir", side_effect=touched):
+            for cwd in ("\\\\evil\\share\\x", "//evil/share/x", "/\\evil/share",
+                        "\\\\?\\UNC\\evil\\share", "//./UNC/evil/share", "///evil/share"):
+                with self.subTest(cwd=cwd):
+                    self.assertIs(server._resolve_repo_root(cwd), server.UNRESOLVED)
+                    self.assertIsNone(server._resolve_repo_name(cwd))
+        for cwd in ("C:/Users/x", "/home/me", "//wsl.localhost/Ubuntu/home", "\\\\wsl$\\Ubuntu"):
+            with self.subTest(cwd=cwd):
+                self.assertFalse(server._is_network_path(cwd))
 
     def test_resolve_repo_roots_batches_and_caches(self):
         repo = self.tmp / "repo"
         self._init_repo(repo)
         first = server._resolve_repo_roots([str(repo), str(self.tmp / "nope")])
         self.assertEqual(Path(first[str(repo)]).resolve(), repo.resolve())
-        self.assertIsNone(first[str(self.tmp / "nope")])
+        self.assertIs(first[str(self.tmp / "nope")], server.UNRESOLVED)
         # Second call is served from the in-process cache.
         second = server._resolve_repo_roots([str(repo)])
         self.assertEqual(second[str(repo)], first[str(repo)])
@@ -81,15 +127,35 @@ class ResolveRepoRootTest(unittest.TestCase):
 class RepoFullNameFromUrlTest(unittest.TestCase):
     def test_https_and_ssh_urls(self):
         cases = {
-            "https://github.com/acme/widgets.git": "acme/widgets",
-            "https://github.com/acme/widgets": "acme/widgets",
-            "http://gitlab.example.org/acme/widgets.git": "acme/widgets",
-            "ssh://git@github.com/acme/widgets.git": "acme/widgets",
-            "git@github.com:acme/widgets.git": "acme/widgets",
-            "git@github.com:acme/widgets": "acme/widgets",
-            # Hosted servers may nest (GitLab subgroups): the last two
-            # segments are the owning namespace and the repository.
-            "https://gitlab.com/group/sub/repo.git": "sub/repo",
+            "https://github.com/acme/widgets.git": "github.com/acme/widgets",
+            "https://GitHub.com/acme/widgets": "github.com/acme/widgets",
+            "http://gitlab.example.org/acme/widgets.git": "gitlab.example.org/acme/widgets",
+            "ssh://git@github.com:22/acme/widgets.git": "github.com/acme/widgets",
+            "git@github.com:acme/widgets.git": "github.com/acme/widgets",
+            "git@github.com:acme/widgets": "github.com/acme/widgets",
+            # GitLab subgroups: every level is part of the repo's identity.
+            "https://gitlab.com/orgA/tools/cli.git": "gitlab.com/orgA/tools/cli",
+            "https://gitlab.com/orgB/tools/cli.git": "gitlab.com/orgB/tools/cli",
+        }
+        for url, expected in cases.items():
+            with self.subTest(url=url):
+                self.assertEqual(server._repo_full_name_from_url(url), expected)
+
+    def test_azure_devops_urls(self):
+        cases = {
+            "https://dev.azure.com/org/projA/_git/app": "dev.azure.com/org/projA/app",
+            "https://dev.azure.com/org/projB/_git/app": "dev.azure.com/org/projB/app",
+            # Every clone URL of one repository has to give the same name.
+            "https://org@dev.azure.com/org/projA/_git/app": "dev.azure.com/org/projA/app",
+            "git@ssh.dev.azure.com:v3/org/projA/app": "dev.azure.com/org/projA/app",
+            "https://org.visualstudio.com/projA/_git/app": "dev.azure.com/org/projA/app",
+            "https://org.visualstudio.com/DefaultCollection/projA/_git/app":
+                "dev.azure.com/org/projA/app",
+            "org@vs-ssh.visualstudio.com:v3/org/projA/app": "dev.azure.com/org/projA/app",
+            # The project's default repository omits the project segment.
+            "https://dev.azure.com/org/_git/app": "dev.azure.com/org/app/app",
+            "https://dev.azure.com/org/My%20Project/_git/app": "dev.azure.com/org/My Project/app",
+            "https://tfs.corp/tfs/Coll/projA/_git/app": "tfs.corp/tfs/Coll/projA/app",
         }
         for url, expected in cases.items():
             with self.subTest(url=url):
@@ -131,7 +197,7 @@ class ResolveRepoNameTest(unittest.TestCase):
     def test_repo_with_origin_resolves_full_name(self):
         repo = self.tmp / "repo"
         self._init_repo(repo, "https://github.com/acme/widgets.git")
-        self.assertEqual(server._resolve_repo_name(str(repo)), "acme/widgets")
+        self.assertEqual(server._resolve_repo_name(str(repo)), "github.com/acme/widgets")
 
     def test_repo_without_origin_returns_none(self):
         repo = self.tmp / "repo"
@@ -149,8 +215,8 @@ class ResolveRepoNameTest(unittest.TestCase):
         roots = {str(repo): str(repo), str(sub): str(repo), str(self.tmp / "plain"): None}
         (self.tmp / "plain").mkdir()
         names = server._resolve_repo_names(roots)
-        self.assertEqual(names[str(repo)], "acme/widgets")
-        self.assertEqual(names[str(sub)], "acme/widgets")
+        self.assertEqual(names[str(repo)], "github.com/acme/widgets")
+        self.assertEqual(names[str(sub)], "github.com/acme/widgets")
         self.assertIsNone(names[str(self.tmp / "plain")])
         # Second call is served from the per-root cache.
         self.assertEqual(server._resolve_repo_names(roots), names)
@@ -230,6 +296,30 @@ class PreferencesTest(unittest.TestCase):
         # No temp-file litter left behind.
         leftovers = list(server.SETTINGS_PATH.parent.glob("settings.json.*.tmp"))
         self.assertEqual(leftovers, [])
+
+
+class RepoRootsEndpointTest(unittest.TestCase):
+    def test_directories_that_could_not_be_checked_are_left_out(self):
+        answers = {"/repo/src": "/repo", "/plain": None, "/gone": server.UNRESOLVED}
+        body = json.dumps({"cwds": list(answers)}).encode("utf-8")
+        handler = server.Handler.__new__(server.Handler)
+        handler.headers = email.message.Message()
+        for key, value in {"Host": "127.0.0.1:9873", "Origin": "http://127.0.0.1:9873",
+                           "Content-Length": str(len(body))}.items():
+            handler.headers[key] = value
+        handler.path = "/api/repo-roots"
+        handler.rfile = io.BytesIO(body)
+        sent = []
+        handler._send_json = lambda obj, status=200: sent.append((status, obj))
+        with mock.patch.object(server, "_resolve_repo_roots", return_value=answers), \
+                mock.patch.object(server, "_resolve_repo_name", return_value="h/o/repo"):
+            handler.do_POST()
+        json.dumps(sent[0][1])  # has to be serializable
+        self.assertEqual(sent, [(200, {
+            "ok": True,
+            "roots": {"/repo/src": "/repo", "/plain": None},
+            "names": {"/repo/src": "h/o/repo", "/plain": None},
+        })])
 
 
 class RequestProvenanceTest(unittest.TestCase):
