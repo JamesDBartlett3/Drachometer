@@ -5,6 +5,7 @@ Stdlib unittest only -- no third-party dependencies, matching the project.
 Run with:  python -m unittest discover -s tests
 """
 
+import importlib.util
 import json
 import os
 import sqlite3
@@ -13,6 +14,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.request
@@ -21,6 +23,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import drachometer_mesh as mesh  # noqa: E402
+
+# The hook file uses dashes in its name, so it cannot be imported normally.
+_HOOK_SPEC = importlib.util.spec_from_file_location(
+    "drachometer_log_usage",
+    Path(__file__).resolve().parent.parent / "hooks" / "drachometer-log-usage.py",
+)
+hook = importlib.util.module_from_spec(_HOOK_SPEC)
+_HOOK_SPEC.loader.exec_module(hook)
 
 # Minimal slice of the production schema sufficient to exercise replication.
 BASE_SCHEMA = """
@@ -506,7 +516,7 @@ class TestCompactionWatermark(MeshTestBase):
         finally:
             conn.close()
 
-    def test_compact_oplog_records_watermark(self):
+    def test_compact_oplog_remembers_exactly_what_it_deleted(self):
         db = self.tmp / "compact-wm.db"
         old_ts = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
         new_ts = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
@@ -517,7 +527,10 @@ class TestCompactionWatermark(MeshTestBase):
             conn.close()
         conn = sqlite3.connect(db)
         try:
-            self.assertGreater(mesh.compaction_watermark(conn), old_ts)
+            self.assertEqual(
+                [r[0] for r in conn.execute("SELECT event_id FROM oplog_compacted")], ["old-1"])
+            # A date cutoff would also block old events this node never held.
+            self.assertIsNone(mesh.compaction_watermark(conn))
         finally:
             conn.close()
 
@@ -582,6 +595,139 @@ class TestCompactionWatermark(MeshTestBase):
         ids_paths = [p for p in requested if "/mesh/event-ids" in p]
         self.assertTrue(ids_paths)
         self.assertIn("since=2026-06-15T00", ids_paths[0])
+
+
+class TestSyncAfterPurge(MeshTestBase):
+    """Deleting events on one node must neither stop newer events from
+    replicating nor hide history the node never received."""
+
+    MESH_ID = "m-abcd1234"
+
+    def _cfg(self, node: str, **extra) -> dict:
+        return {"enabled": True, "mesh_id": self.MESH_ID, "node_id": node,
+                "peers": [], "max_retries": 0, **extra}
+
+    def _node(self, node: str) -> tuple[Path, str]:
+        db = self.tmp / f"{node}.db"
+        conn = sqlite3.connect(db)
+        conn.executescript(BASE_SCHEMA)
+        mesh.ensure_schema(conn)
+        conn.close()
+        cfg = self._cfg(node)
+        server = mesh._ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            mesh._make_mesh_handler(cfg, mesh._PeerRegistry(cfg), "test", db),
+        )
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return db, f"127.0.0.1:{server.server_address[1]}"
+
+    def _turn(self, db: Path, node: str, session: str, days_ago: float) -> None:
+        at = (datetime.now(timezone.utc) - timedelta(days=days_ago)).isoformat()
+        payload = mesh.turn_payload({
+            "session_id": session, "turn_id": "turn-1", "recorded_at": at,
+            "stop_reason": "end_turn", "input_tokens": 1, "output_tokens": 1,
+            "cache_read_tokens": 0, "cache_creation_tokens": 0,
+            "cwd": "/tmp", "git_branch": "main", "model_key": "claude-opus-4-8",
+        })
+        with mesh._db(db) as conn:
+            event_id = mesh.emit_event(conn, node, "turn", payload)
+            conn.execute("UPDATE oplog SET created_at = ? WHERE event_id = ?", (at, event_id))
+            mesh._project_turn(conn, payload)
+
+    def _pull(self, db: Path, node: str, peer: str) -> int:
+        mesh.DB_PATH = db
+        return mesh.sync_with_peer(self._cfg(node), peer)
+
+    def test_new_turns_replicate_after_the_origin_purged_old_ones(self):
+        db_a, peer_a = self._node("nodeA")
+        db_b, _ = self._node("nodeB")
+        for i in range(5):
+            self._turn(db_a, "nodeA", f"old-{i}", days_ago=40)
+        self.assertEqual(self._pull(db_b, "nodeB", peer_a), 5)
+        with mesh._db(db_a) as conn:
+            hook.purge_old_records(conn, 30)
+        self._turn(db_a, "nodeA", "after-purge", days_ago=0)
+        self._pull(db_b, "nodeB", peer_a)
+        self.assertIn("after-purge", turn_sessions(db_b))
+        # Retention on A deletes nothing on B.
+        self.assertEqual(len(turn_sessions(db_b)), 6)
+
+    def test_equal_counts_with_different_events_still_sync(self):
+        # One event purged per event added keeps the count constant.
+        db_a, peer_a = self._node("nodeA")
+        db_b, _ = self._node("nodeB")
+        self._turn(db_a, "nodeA", "old", days_ago=40)
+        self._pull(db_b, "nodeB", peer_a)
+        with mesh._db(db_a) as conn:
+            hook.purge_old_records(conn, 30)
+        self._turn(db_a, "nodeA", "replacement", days_ago=0)
+        self._pull(db_b, "nodeB", peer_a)
+        self.assertIn("replacement", turn_sessions(db_b))
+
+    def test_compact_does_not_hide_history_never_received(self):
+        db_c, _ = self._node("nodeC")
+        db_d, peer_d = self._node("nodeD")
+        self._turn(db_c, "nodeC", "c-old", days_ago=9)
+        self._turn(db_c, "nodeC", "c-new", days_ago=0)
+        self._turn(db_d, "nodeD", "offline-9-days", days_ago=9)
+        result = mesh.compact_oplog(
+            self._cfg("nodeC", retention_days=7, retention_keep_per_origin=0), db_path=db_c)
+        self.assertEqual(result["deleted"], 1)
+        self._pull(db_c, "nodeC", peer_d)
+        self.assertIn("offline-9-days", turn_sessions(db_c))
+
+    def test_compacted_events_are_not_pulled_back(self):
+        db_a, peer_a = self._node("nodeA")
+        db_b, _ = self._node("nodeB")
+        self._turn(db_a, "nodeA", "old", days_ago=9)
+        self._turn(db_a, "nodeA", "new", days_ago=0)
+        self._pull(db_b, "nodeB", peer_a)
+        mesh.compact_oplog(
+            self._cfg("nodeB", retention_days=7, retention_keep_per_origin=0), db_path=db_b)
+        self.assertEqual(self._pull(db_b, "nodeB", peer_a), 0)
+        self.assertEqual(event_count(db_b), 1)
+        self.assertEqual(turn_sessions(db_b), {"old", "new"})  # usage is untouched
+
+    def test_purged_history_stays_purged_even_from_a_peer_ignoring_since(self):
+        db_a, peer_a = self._node("nodeA")
+        db_b, _ = self._node("nodeB")
+        self._turn(db_a, "nodeA", "old", days_ago=40)
+        self._turn(db_a, "nodeA", "new", days_ago=0)
+        self._pull(db_b, "nodeB", peer_a)
+        with mesh._db(db_b) as conn:
+            hook.purge_old_records(conn, 30)
+        orig = mesh._get_json
+        self.addCleanup(setattr, mesh, "_get_json", orig)
+        # Releases up to 0.0.5 do not know the `since` parameter.
+        mesh._get_json = lambda peer, path, timeout=5.0: orig(
+            peer, path.replace("&since=", "&ignored="), timeout)
+        self._pull(db_b, "nodeB", peer_a)
+        self.assertEqual(turn_sessions(db_b), {"new"})
+
+    def test_settled_peers_do_not_refetch_event_ids_every_round(self):
+        db_a, peer_a = self._node("nodeA")
+        db_b, _ = self._node("nodeB")
+        for i in range(3):
+            self._turn(db_a, "nodeA", f"old-{i}", days_ago=40)
+        self._turn(db_a, "nodeA", "new", days_ago=0)
+        self._pull(db_b, "nodeB", peer_a)
+        with mesh._db(db_a) as conn:
+            hook.purge_old_records(conn, 30)  # the two sets now differ for good
+        self._pull(db_b, "nodeB", peer_a)
+        paths = []
+        orig = mesh._get_json
+        self.addCleanup(setattr, mesh, "_get_json", orig)
+
+        def recording(peer, path, timeout=5.0):
+            paths.append(path)
+            return orig(peer, path, timeout)
+
+        mesh._get_json = recording
+        self._pull(db_b, "nodeB", peer_a)
+        self.assertTrue(paths)
+        self.assertEqual([p for p in paths if "/mesh/event-ids" in p], [])
 
 
 class TestTwoNodeConvergence(MeshTestBase):

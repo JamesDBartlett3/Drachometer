@@ -132,6 +132,11 @@ def purge_old_records(conn: sqlite3.Connection, retention_days: int) -> None:
         )
     except sqlite3.OperationalError:
         pass  # pre-mesh database without oplog/mesh_meta; nothing to age out
+    try:
+        # The watermark now covers these, so the per-event list can shrink.
+        conn.execute("DELETE FROM oplog_compacted WHERE created_at < ?", (cutoff,))
+    except sqlite3.OperationalError:
+        pass  # no compaction table yet
     conn.commit()
 
 

@@ -295,6 +295,12 @@ CREATE TABLE IF NOT EXISTS mesh_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+-- Ids of events compact_oplog() deleted, so sync does not pull them back.
+CREATE TABLE IF NOT EXISTS oplog_compacted (
+    event_id    TEXT PRIMARY KEY,
+    origin_node TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+) WITHOUT ROWID;
 """
 
 
@@ -705,10 +711,33 @@ def local_origin_counts(conn: sqlite3.Connection) -> dict[str, int]:
     }
 
 
-# mesh_meta key holding the cutoff of the most recent oplog compaction. Events
-# at/below it were deleted locally, so anti-entropy must never re-pull them --
-# a peer still holding them would otherwise re-feed (and re-project) purged
-# history on the next gossip round.
+def origin_fingerprints(conn: sqlite3.Connection) -> dict[str, str]:
+    """Hash of the exact set of event ids held for each origin.
+
+    Counts cannot say whether a peer has something we lack once either side
+    deletes events (retention, compaction): the counts drop, or stay equal
+    while the contents differ. Equal fingerprints mean equal sets.
+    """
+    digests: dict = {}
+    for origin, event_id in conn.execute(
+        "SELECT origin_node, event_id FROM oplog ORDER BY event_id"
+    ):
+        digests.setdefault(origin, hashlib.sha256()).update(f"{event_id}\n".encode("utf-8"))
+    return {origin: digest.hexdigest() for origin, digest in digests.items()}
+
+
+# (db, peer, origin) -> (peer's fingerprint, our fingerprint) as of the last
+# pass that found nothing to pull. Sets that differ for good (one side purged)
+# then cost one comparison per round instead of a full id listing.
+_SETTLED: dict[tuple[str, str, str], tuple[str, str | None]] = {}
+
+
+# mesh_meta key holding the cutoff of the most recent retention purge (see
+# purge_old_records in the hook). The user asked not to keep anything older, so
+# anti-entropy must never pull events at/below it -- a peer still holding them
+# would otherwise re-feed (and re-project) purged history on the next gossip
+# round. compact_oplog() does not use it: compaction trims only the oplog, so
+# old events this node has never seen must still be accepted.
 COMPACTION_WATERMARK_KEY = "compaction_watermark"
 
 
@@ -951,9 +980,11 @@ def _make_mesh_handler(cfg: dict, registry: _PeerRegistry, app_version: str,
                     return
                 with _db(db_path) as conn:
                     origins = local_origin_counts(conn)
+                    fingerprints = origin_fingerprints(conn)
                 self._send_json({
                     "schema_version": SCHEMA_VERSION,
                     "origins": origins,
+                    "fingerprints": fingerprints,
                 })
             elif path == "/mesh/event-ids":
                 if not self._require_mesh_id(params.get("mesh_id")):
@@ -1117,12 +1148,19 @@ def sync_with_peer(cfg: dict, peer: str) -> int:
 
             remote = _get_json(peer, _mesh_path("/mesh/digest", cfg["mesh_id"]))
             with _db() as conn:
-                local_counts = local_origin_counts(conn)
+                local_fingerprints = origin_fingerprints(conn)
                 watermark = compaction_watermark(conn)
+            remote_fingerprints = remote.get("fingerprints") or {}
             applied = 0
             for origin, remote_count in (remote.get("origins") or {}).items():
-                if local_counts.get(origin, 0) >= remote_count:
+                # Releases up to 0.0.5 send only counts; a changed count is
+                # then the best available sign that there is something new.
+                theirs = remote_fingerprints.get(origin) or f"count:{remote_count}"
+                ours = local_fingerprints.get(origin)
+                settled_key = (str(DB_PATH), peer, origin)
+                if theirs == ours or _SETTLED.get(settled_key) == (theirs, ours):
                     continue
+                applied_before = applied
                 remote_ids = _get_json(
                     peer,
                     _mesh_path("/mesh/event-ids", cfg["mesh_id"], origin=origin, since=watermark),
@@ -1130,7 +1168,9 @@ def sync_with_peer(cfg: dict, peer: str) -> int:
                 with _db() as conn:
                     have = {
                         r[0] for r in conn.execute(
-                            "SELECT event_id FROM oplog WHERE origin_node = ?", (origin,)
+                            "SELECT event_id FROM oplog WHERE origin_node = ? "
+                            "UNION SELECT event_id FROM oplog_compacted WHERE origin_node = ?",
+                            (origin, origin),
                         )
                     }
                 missing = [i for i in remote_ids if i not in have]
@@ -1148,9 +1188,14 @@ def sync_with_peer(cfg: dict, peer: str) -> int:
                     )
                     with _APPLY_LOCK, connect() as conn:
                         for ev in events:
+                            if watermark and isinstance(ev, dict) \
+                                    and str(ev.get("created_at") or "") <= watermark:
+                                continue  # the peer predates `since`; stay purged
                             if apply_event(conn, ev):
                                 applied += 1
                         conn.commit()
+                if applied == applied_before:
+                    _SETTLED[settled_key] = (theirs, ours)
             with _METRICS_LOCK:
                 _METRICS["last_sync_at"] = datetime.now(timezone.utc).isoformat()
                 _METRICS["last_sync_peer"] = peer
@@ -2083,11 +2128,16 @@ def compact_oplog(cfg: dict | None = None, db_path: Path | None = None, dry_run:
         if dry_run:
             return {"deleted": len(delete_ids), "kept": len(rows) - len(delete_ids), "dry_run": True, "retention_days": retention_days}
         if delete_ids:
-            placeholders = ",".join("?" for _ in delete_ids)
-            conn.execute(f"DELETE FROM oplog WHERE event_id IN ({placeholders})", delete_ids)
-            # Advance the watermark so peers still holding the deleted events
-            # cannot re-feed them (deleted history must stay deleted).
-            record_compaction_watermark(conn, cutoff)
+            # Remember exactly what was deleted so peers still holding these
+            # events cannot re-feed them. A date cutoff would also hide old
+            # events this node has never received.
+            id_rows = [(event_id,) for event_id in delete_ids]
+            conn.executemany(
+                "INSERT OR IGNORE INTO oplog_compacted (event_id, origin_node, created_at) "
+                "SELECT event_id, origin_node, created_at FROM oplog WHERE event_id = ?",
+                id_rows,
+            )
+            conn.executemany("DELETE FROM oplog WHERE event_id = ?", id_rows)
             conn.commit()
         return {"deleted": len(delete_ids), "kept": len(rows) - len(delete_ids), "dry_run": False, "retention_days": retention_days}
 
