@@ -251,26 +251,30 @@ class ThemeTest(unittest.TestCase):
 
     COMMUNITY = "cmoj88c0h000404ld36zu87j8"
 
-    def _load(self, *links: str) -> list:
+    def _load(self, *links: str, keep: bool = False) -> list:
         return run_js(self, f"""
-            let applied, asked;
-            const document = {{ documentElement: {{ style: {{ setProperty: (k, v) => (applied[k] = v) }} }} }};
+            let applied = {{}}, asked;
+            const document = {{ documentElement: {{ style: {{
+              setProperty: (k, v) => (applied[k] = v), removeProperty: (k) => delete applied[k] }} }} }};
             const fetch = async (url) => {{
               asked.push(url);
               const ok = ["{self.COMMUNITY}", "claude", "claude.json"]
                 .includes(url.replace("https://tweakcn.com/r/themes/", ""));
               return {{ ok, status: ok ? 200 : 500, json: async () => ({{
                 name: "Wild Party ",
-                cssVars: {{ light: {{ primary: "white" }}, dark: {{ primary: "oklch(0.6 0.2 321)" }} }} }}) }};
+                cssVars: {{ light: {{ primary: "white", radius: "2rem" }},
+                           dark: {{ primary: "oklch(0.6 0.2 321)", radius: "0rem",
+                                    ...(url.includes("claude") ? {{ accent: "cyan" }} : {{}}) }} }} }}) }};
             }};
             let customThemeActive = false, themeLoadedFor = null, themeLoadedName = null;
             {js("THEME_VAR_MAP")}{js("parseTweakcnInput")}{js("loadTweakcnTheme")}
             (async () => {{
               const results = [];
               for (const link of {json.dumps(links)}) {{
-                [applied, asked, customThemeActive] = [{{}}, [], false];
+                asked = [];
+                if (!{json.dumps(keep)}) [applied, customThemeActive] = [{{}}, false];
                 const r = await loadTweakcnTheme(link).then((name) => ({{ name }}), (e) => ({{ error: e.message }}));
-                results.push({{ link, ...r, applied, asked, customThemeActive }});
+                results.push({{ link, ...r, applied: {{ ...applied }}, asked, customThemeActive }});
               }}
               console.log(JSON.stringify(results));
             }})();""")
@@ -287,7 +291,14 @@ class ThemeTest(unittest.TestCase):
                 "claude"):
             with self.subTest(result["link"]):
                 self.assertEqual(result.get("name"), "Wild Party", result)
-                self.assertEqual(result["applied"], {"--accent": "oklch(0.6 0.2 321)"})
+                accents = {"--accent2": "cyan", "--range": "cyan"} if "claude" in result["link"] else {}
+                # The radius comes from the light palette, as on tweakcn.
+                self.assertEqual(result["applied"],
+                                 {"--accent": "oklch(0.6 0.2 321)", "--radius": "2rem", **accents})
+
+    def test_nothing_is_left_of_the_previous_theme(self):
+        _, second = self._load("claude", self.COMMUNITY, keep=True)
+        self.assertEqual(second["applied"], {"--accent": "oklch(0.6 0.2 321)", "--radius": "2rem"})
 
     def test_unknown_theme_is_explained_and_changes_nothing(self):
         [result] = self._load("https://tweakcn.com/themes/no-such-theme")

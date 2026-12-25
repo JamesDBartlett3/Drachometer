@@ -11,10 +11,6 @@
       rel="stylesheet"
       href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css"
     />
-    <link
-      rel="stylesheet"
-      href="https://cdn.jsdelivr.net/npm/flatpickr/dist/themes/dark.css"
-    />
     <script src="https://cdn.jsdelivr.net/npm/flatpickr"></script>
     <style>
       :root {
@@ -30,6 +26,14 @@
         --blue: #60a5fa;
         --purple: #a78bfa;
         --cyan: #22d3ee;
+        /* The calendar; a tweakcn theme brings its own values for these. */
+        --popover: var(--surface);
+        --popover-text: var(--text);
+        --popover-shadow: 0 4px 12px rgb(0 0 0 / 0.3);
+        --range: color-mix(in srgb, var(--accent) 25%, var(--surface));
+        --range-text: var(--text);
+        --on-accent: #fff;
+        --radius: 8px;
       }
 
       /* Light mode: same variable names, swapped values. A pasted tweakcn
@@ -391,11 +395,20 @@
       }
 
       .date-slicer .date-range {
+        position: relative;
         margin-left: 4px;
+      }
+      .date-range svg {
+        position: absolute;
+        left: 11px;
+        top: 50%;
+        transform: translateY(-50%);
+        color: var(--muted);
+        pointer-events: none;
       }
 
       #date-range-picker {
-        padding: 5px 14px;
+        padding: 5px 12px 5px 32px;
         border-radius: 6px;
         border: 1px solid var(--border);
         background: var(--surface);
@@ -575,24 +588,163 @@
         height: auto;
       }
 
+      /* The date range calendar, laid out like the shadcn/ui one that
+         tweakcn shows its themes with. flatpickr sets widths inline and has
+         very specific selectors, hence the !important. */
       .flatpickr-calendar {
-        background: var(--surface) !important;
-        border-color: var(--border) !important;
-        font-family: inherit !important;
+        --day: 32px;
+        --round: max(0px, calc(var(--radius) - 2px));
+        width: max-content !important;
+        margin-top: 4px;
+        padding: 12px;
+        border: 1px solid var(--border);
+        border-radius: var(--round);
+        background: var(--popover);
+        color: var(--popover-text);
+        box-shadow: var(--popover-shadow);
+        font-family: inherit;
+        font-size: 14px;
+        line-height: 20px;
       }
-
+      .flatpickr-calendar::before,
+      .flatpickr-calendar::after {
+        display: none;
+      }
+      .flatpickr-months,
+      .flatpickr-weekdays,
+      .flatpickr-days {
+        width: auto !important;
+        gap: 16px;
+      }
+      .flatpickr-months {
+        position: relative;
+      }
+      .flatpickr-months .flatpickr-month,
+      .flatpickr-current-month {
+        height: var(--day);
+        color: inherit;
+        fill: inherit;
+      }
+      .flatpickr-current-month {
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        gap: 4px;
+        left: var(--day);
+        right: var(--day);
+        width: auto;
+        padding: 0;
+        font-size: 14px;
+        font-weight: 500;
+      }
+      .flatpickr-current-month span.cur-month,
+      .flatpickr-current-month input.cur-year {
+        margin: 0;
+        padding: 0;
+        font-weight: 500;
+      }
+      .flatpickr-current-month span.cur-month:hover,
+      .flatpickr-current-month .numInputWrapper:hover {
+        background: none;
+      }
+      .flatpickr-current-month .numInputWrapper {
+        width: 4.5ch;
+      }
+      .flatpickr-current-month .numInputWrapper span {
+        display: none;
+      }
+      .flatpickr-months .flatpickr-prev-month,
+      .flatpickr-months .flatpickr-next-month {
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        width: var(--day);
+        height: var(--day);
+        padding: 0;
+        border-radius: var(--round);
+        color: inherit;
+      }
+      .flatpickr-prev-month:hover,
+      .flatpickr-next-month:hover,
+      .flatpickr-day:hover,
+      .flatpickr-day:focus {
+        background: color-mix(in srgb, var(--range) 50%, transparent) !important;
+        color: var(--range-text) !important;
+      }
+      .flatpickr-day:focus-visible {
+        outline: 2px solid color-mix(in srgb, var(--accent) 60%, var(--popover-text));
+        outline-offset: 1px;
+      }
+      .flatpickr-weekdays {
+        height: auto;
+        margin-top: 16px;
+      }
+      span.flatpickr-weekday {
+        flex: 0 0 var(--day);
+        color: var(--muted);
+        font-size: 12.8px;
+        font-weight: 400;
+        line-height: 19px;
+      }
+      .flatpickr-days .dayContainer {
+        isolation: isolate; /* keeps the ::before below inside the calendar */
+        justify-content: flex-start;
+        width: calc(7 * var(--day));
+        min-width: 0;
+        max-width: none;
+        padding: 0;
+        box-shadow: none;
+      }
+      .flatpickr-day {
+        visibility: visible !important; /* days of the neighboring months */
+        flex: 0 0 var(--day);
+        max-width: none;
+        height: var(--day);
+        margin-top: 8px !important;
+        border: 0;
+        border-radius: var(--round) !important;
+        box-shadow: none !important;
+        color: inherit;
+        line-height: var(--day);
+      }
+      .flatpickr-day.prevMonthDay,
+      .flatpickr-day.nextMonthDay {
+        color: var(--muted);
+      }
+      .flatpickr-day.today,
+      .flatpickr-day.inRange {
+        background: var(--range) !important;
+        color: var(--range-text) !important;
+      }
+      .flatpickr-day.inRange:not(:nth-child(7n + 1)) {
+        border-top-left-radius: 0 !important;
+        border-bottom-left-radius: 0 !important;
+      }
+      .flatpickr-day.inRange:not(:nth-child(7n)) {
+        border-top-right-radius: 0 !important;
+        border-bottom-right-radius: 0 !important;
+      }
       .flatpickr-day.selected,
       .flatpickr-day.startRange,
       .flatpickr-day.endRange {
         background: var(--accent) !important;
-        border-color: var(--accent) !important;
+        color: var(--on-accent) !important;
       }
-
-      .flatpickr-day.inRange {
-        background: rgba(200, 117, 51, 0.25) !important;
-        box-shadow:
-          -5px 0 0 rgba(200, 117, 51, 0.25),
-          5px 0 0 rgba(200, 117, 51, 0.25) !important;
+      /* The range goes on behind the rounded corners of its first and last day. */
+      .flatpickr-day.startRange:not(:nth-child(7n)):has(+ .inRange, + .endRange)::before,
+      .inRange + .flatpickr-day.endRange:not(:nth-child(7n + 1))::before,
+      .startRange + .flatpickr-day.endRange:not(:nth-child(7n + 1))::before {
+        content: "";
+        position: absolute;
+        inset: 0;
+        z-index: -1;
+        background: var(--range);
+      }
+      .flatpickr-day.startRange::before {
+        border-radius: var(--round) 0 0 var(--round);
+      }
+      .flatpickr-day.endRange::before {
+        border-radius: 0 var(--round) var(--round) 0;
       }
 
       /* Hamburger menu button (opens the settings modal) */
@@ -953,6 +1105,11 @@
         <button data-range="30">30d</button>
         <button data-range="90">90d</button>
         <div class="date-range">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="18" rx="2" />
+            <path d="M8 2v4M16 2v4M3 10h18" />
+          </svg>
           <input
             type="text"
             id="date-range-picker"
@@ -2965,7 +3122,7 @@
             b.classList.toggle("active", b.dataset.range === dateRange);
           });
           if (dateFrom && dateTo) {
-            fp.setDate([dateFrom, dateTo], false);
+            fp.setDate([dateFrom, dateTo], false, "Y-m-d");
             document
               .querySelectorAll("#date-slicer button")
               .forEach((b) => b.classList.remove("active"));
@@ -2974,10 +3131,31 @@
       }
 
       // --- Date slicer ---
+      const chevron = (path) =>
+        `<svg width="16" height="16" viewBox="0 0 24 24" style="width:16px;height:16px;fill:none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path style="fill:none" d="${path}" /></svg>`;
+      const roomForTwoMonths = matchMedia("(min-width: 640px)");
       const fp = flatpickr("#date-range-picker", {
         mode: "range",
-        dateFormat: "Y-m-d",
+        dateFormat: "M d, Y",
+        locale: {
+          rangeSeparator: " - ",
+          weekdays: {
+            ...flatpickr.l10ns.default.weekdays,
+            shorthand: ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"],
+          },
+        },
+        monthSelectorType: "static",
+        showMonths: roomForTwoMonths.matches ? 2 : 1,
+        prevArrow: chevron("m15 18-6-6 6-6"),
+        nextArrow: chevron("m9 18 6-6-6-6"),
         disableMobile: true,
+        onOpen(dates, _text, picker) {
+          // Start with the first day of the range. Without one, end with this
+          // month: there is nothing to pick in the future.
+          const now = new Date();
+          const back = picker.config.showMonths - 1;
+          picker.jumpToDate(dates[0] || new Date(now.getFullYear(), now.getMonth() - back, 1));
+        },
         onChange(dates) {
           if (dates.length === 2) {
             // Format in local time — flatpickr dates are at local midnight, so
@@ -2995,6 +3173,10 @@
           }
         },
       });
+
+      roomForTwoMonths.addEventListener("change", (e) =>
+        fp.set("showMonths", e.matches ? 2 : 1),
+      );
 
       document.getElementById("version-banner").addEventListener("click", () => {
         meshIndicator.click();
@@ -3611,7 +3793,14 @@
         ["border", "--border"],
         ["muted-foreground", "--muted"],
         ["primary", "--accent"],
+        ["primary-foreground", "--on-accent"],
         ["accent", "--accent2"],
+        ["accent", "--range"],
+        ["accent-foreground", "--range-text"],
+        ["popover", "--popover"],
+        ["popover-foreground", "--popover-text"],
+        ["shadow-md", "--popover-shadow"],
+        ["radius", "--radius"],
         ["destructive", "--red"],
         ["chart-1", "--blue"],
         ["chart-2", "--green"],
@@ -3649,11 +3838,14 @@
             `tweakcn could not load the theme "${slug}" (HTTP ${resp.status}). Check that the link is right.`,
           );
         const data = await resp.json();
-        const vars = data && data.cssVars && (data.cssVars.dark || data.cssVars.light);
-        if (!vars) throw new Error(`Theme "${slug}" has no CSS variables to apply.`);
+        const { light, dark } = (data && data.cssVars) || {};
+        if (!light && !dark) throw new Error(`Theme "${slug}" has no CSS variables to apply.`);
+        // Like tweakcn itself, take the corner radius from the light palette.
+        const vars = { ...(dark || light), radius: light?.radius || dark?.radius };
         const root = document.documentElement;
         THEME_VAR_MAP.forEach(([from, to]) => {
           if (vars[from]) root.style.setProperty(to, vars[from]);
+          else root.style.removeProperty(to); // of the theme before this one
         });
         customThemeActive = true;
         themeLoadedFor = slug;
