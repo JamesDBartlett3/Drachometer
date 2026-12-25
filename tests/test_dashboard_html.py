@@ -15,7 +15,9 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import unittest
+from html.parser import HTMLParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -310,6 +312,83 @@ class ThemeTest(unittest.TestCase):
             with self.subTest(result["link"]):
                 self.assertIn("doesn't look like a tweakcn theme link", result["error"])
                 self.assertEqual(result["asked"], [])
+
+
+class MarkdownTest(unittest.TestCase):
+    """The README window and the release notes."""
+
+    def _html(self, *texts: str) -> list:
+        functions = "".join(js(name) for name in (
+            "esc", "renderMarkdown", "markdownTable", "codeBox", "headingSlug", "inline"))
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "texts.json"  # the README is too long for a command line
+            source.write_text(json.dumps(texts), encoding="utf-8")
+            return run_js(self, f"""{functions}
+                const texts = JSON.parse(require("fs").readFileSync({json.dumps(str(source))}, "utf-8"));
+                console.log(JSON.stringify(texts.map((text) => renderMarkdown(text))));""")
+
+    def test_table(self):
+        [html] = self._html(
+            "Before:\n\n| Name | Count | |\n| :--- | ----: |:-:|\n| `a\\|<b>` | **2** | x |\n| only |\n\nAfter")
+        self.assertEqual(html, (
+            '<p>Before:</p><div class="table-box"><table><thead><tr><th style="text-align:left">Name</th>'
+            '<th style="text-align:right">Count</th><th style="text-align:center"></th></tr></thead><tbody>'
+            '<tr><td style="text-align:left"><code>a|&lt;b&gt;</code></td>'
+            '<td style="text-align:right"><strong>2</strong></td><td style="text-align:center">x</td></tr>'
+            '<tr><td style="text-align:left">only</td><td style="text-align:right"></td>'
+            '<td style="text-align:center"></td></tr></tbody></table></div><p>After</p>'))
+
+    def test_code_boxes_have_copy_buttons_also_within_lists(self):
+        [html] = self._html("1. Delete it:\n   ```bash\n   # all\n\n     rm <x>\n   ```\n2. Done\n")
+        self.assertRegex(html, (
+            r'^<ol><li>Delete it:<div class="code-box"><pre><code># all\n\n  rm &lt;x&gt;</code></pre>'
+            r'<button[^>]*class="copy-btn"[^>]*>Copy</button></div></li><li>Done</li></ol>$'))
+
+    def test_nested_lists(self):
+        self.assertEqual(self._html("1. One\n   - a\n   - b\n     more\n2. Two\n\ntext", "3. x\n- y"), [
+            "<ol><li>One<ul><li>a</li><li>b\nmore</li></ul></li><li>Two</li></ol><p>text</p>",
+            '<ol start="3"><li>x</li></ol><ul><li>y</li></ul>'])
+
+    def test_text_formats(self):
+        texts = ["`<mesh-id> **x**`", "**[`f_a_b`](f.json)** _(not set)_ *your* A_B_C 2 * 3 * 4",
+                 "[up](#a-b)", "see https://e.org/a_b_c.", "a \\* b &amp; c & d", "> q\n> **r**"]
+        new_tab = 'target="_blank" rel="noopener noreferrer"'
+        self.assertEqual(self._html(*texts), [
+            "<p><code>&lt;mesh-id&gt; **x**</code></p>",
+            f'<p><strong><a href="f.json" {new_tab}><code>f_a_b</code></a></strong> '
+            "<em>(not set)</em> <em>your</em> A_B_C 2 * 3 * 4</p>",
+            '<p><a href="#a-b">up</a></p>',
+            f'<p>see <a href="https://e.org/a_b_c" {new_tab}>https://e.org/a_b_c</a>.</p>',
+            "<p>a * b &amp; c &amp; d</p>",
+            "<blockquote><p>q\n<strong>r</strong></p></blockquote>"])
+
+    def test_hostile_release_notes_are_harmless(self):
+        for html in self._html(HOSTILE, f"| {HOSTILE} |\n| --- | --- |", f"- `{HOSTILE}`\n# {HOSTILE}",
+                               "[x](javascript:alert(1)) ![y](javascript:alert) [z](data:text/html,x)",
+                               '[a](https://e.org/"onclick="x) ![b" onerror="x](c.png)'):
+            with self.subTest(html):
+                found = []
+                parser = HTMLParser()
+                parser.handle_starttag = lambda tag, attrs: found.append((tag, dict(attrs)))
+                parser.feed(html)
+                self.assertTrue(found)
+                for tag, attrs in found:
+                    self.assertNotEqual(tag, "script")
+                    self.assertFalse([name for name in attrs if name.startswith("on")])
+                    self.assertNotRegex(attrs.get("href", "") + attrs.get("src", ""), "script:|data:")
+
+    def test_the_readme(self):
+        text = (ROOT / "README.md").read_text(encoding="utf-8")
+        [html] = self._html(text)
+        fences = len(re.findall(r"^ *```", text, re.M)) // 2
+        self.assertEqual((html.count("<pre>"), html.count('class="copy-btn"')), (fences, fences))
+        self.assertEqual(html.count("<table>"), len(re.findall(r"^\| *-", text, re.M)))
+        prose = re.sub(r"<(pre|code)>.*?</\1>", "", html, flags=re.S)
+        for leftover in ("```", "**", "](", "|"):
+            self.assertNotIn(leftover, prose)
+        targets = set(re.findall(r'href="#([^"]*)"', html))
+        self.assertTrue(targets)
+        self.assertLessEqual(targets, set(re.findall(r'id="readme-([^"]*)"', html)))
 
 
 class ChartStartPositionsTest(unittest.TestCase):
