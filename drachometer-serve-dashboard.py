@@ -601,6 +601,13 @@ def _complete_usage() -> None:
         time.sleep(TRANSCRIPT_CHECK_SECONDS)
 
 
+class DashboardServer(ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+    # Hooks that run at the same moment each start a server, and only one may
+    # get the port. On Windows this option would let all of them have it.
+    allow_reuse_address = os.name != "nt"
+
+
 def main():
     watcher = threading.Thread(target=_watch_db, daemon=True)
     watcher.start()
@@ -623,11 +630,8 @@ def main():
         except Exception:
             pass
 
-    class ThreadingServer(ThreadingMixIn, HTTPServer):
-        daemon_threads = True
-
     try:
-        server = ThreadingServer(("127.0.0.1", PORT), Handler)
+        server = DashboardServer(("127.0.0.1", PORT), Handler)
     except OSError:
         sys.exit(0)
     _write_pid_file()

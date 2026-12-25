@@ -25,6 +25,14 @@ server = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(server)
 
 
+class PortTest(unittest.TestCase):
+    def test_a_second_server_does_not_get_the_port(self):
+        first = server.DashboardServer(("127.0.0.1", 0), server.Handler)
+        self.addCleanup(first.server_close)
+        with self.assertRaises(OSError):
+            server.DashboardServer(first.server_address, server.Handler).server_close()
+
+
 @unittest.skipIf(shutil.which("git") is None, "git not available")
 class ResolveRepoRootTest(unittest.TestCase):
     def setUp(self):

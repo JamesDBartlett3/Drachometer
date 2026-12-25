@@ -52,6 +52,42 @@ class ExistingInstallationTest(unittest.TestCase):
                          ["102_good.sql"])
 
 
+class RunningInstanceTest(unittest.TestCase):
+    """Stopping servers, against a simulated port that several may share."""
+
+    def _stop(self, pids: list, *, polite: bool = True, killable: bool = True) -> tuple:
+        running = list(pids)  # the first one answers
+
+        def shutdown():
+            return bool(polite and running and running.pop(0))
+
+        def kill(pid):
+            if killable and pid in running:
+                running.remove(pid)
+                return True
+            return False
+
+        clock = iter(range(1000))
+        with mock.patch.multiple(
+                installer, is_port_open=lambda *a: bool(running), read_pid_file=lambda: None,
+                query_running_health=lambda *a: {"version": "0.0.5", "pid": running[0]} if running else None,
+                request_server_shutdown=shutdown, terminate_pid=kill), \
+                mock.patch.object(installer.time, "sleep"), \
+                mock.patch.object(installer.time, "time", lambda: next(clock)), \
+                mock.patch.object(installer.sys, "stdin", mock.Mock(isatty=lambda: False)), \
+                mock.patch("builtins.print"):
+            return installer.stop_running_instance(force=False), running
+
+    def test_every_server_on_the_port_is_stopped(self):
+        for pids in ([], [11], [11, 22], [11, 22, 33]):
+            for polite in (True, False):
+                with self.subTest(pids=pids, polite=polite):
+                    self.assertEqual(self._stop(pids, polite=polite), (True, []))
+
+    def test_a_server_that_cannot_be_stopped_is_reported(self):
+        self.assertEqual(self._stop([11, 22], polite=False, killable=False), (False, [11, 22]))
+
+
 class InstallerVersioningTest(unittest.TestCase):
     def test_write_installed_version_replaces_stale_metadata(self):
         with tempfile.TemporaryDirectory() as tmpdir:

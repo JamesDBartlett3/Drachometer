@@ -183,13 +183,16 @@ def terminate_pid(pid: int) -> bool:
         return False
 
 
-def wait_port_closed(host: str, port: int, timeout: float) -> bool:
+def wait_server_stopped(pid: int | None, timeout: float) -> bool:
+    """Wait until nothing listens on the dashboard port. Gives up early when a
+    server other than ``pid`` answers there."""
     deadline = time.time() + timeout
-    while time.time() < deadline:
-        if not is_port_open(host, port, 0.3):
-            return True
+    while is_port_open("127.0.0.1", DASHBOARD_PORT, 0.3):
+        answering = (query_running_health() or {}).get("pid")
+        if time.time() > deadline or (pid and answering and answering != pid):
+            return False
         time.sleep(0.3)
-    return not is_port_open(host, port, 0.3)
+    return True
 
 
 def stop_running_instance(force: bool) -> bool:
@@ -202,22 +205,27 @@ def stop_running_instance(force: bool) -> bool:
     if not is_port_open("127.0.0.1", DASHBOARD_PORT):
         return True
 
-    health = query_running_health()
-    pid_info = read_pid_file()
-    version = (health or {}).get("version") or (pid_info or {}).get("version") or "unknown"
-    pid = (health or {}).get("pid") or (pid_info or {}).get("pid")
-    print(f"  Detected a running Drachometer instance (version {version}"
-          f"{f', pid {pid}' if pid else ''}) on port {DASHBOARD_PORT}.")
+    # Up to v0.0.5, several servers could share the port on Windows. Only one of
+    # them answers at a time, so stop them one after the other.
+    tried = set()
+    while True:
+        health = query_running_health()
+        pid_info = read_pid_file()
+        version = (health or {}).get("version") or (pid_info or {}).get("version") or "unknown"
+        pid = (health or {}).get("pid") or (pid_info or {}).get("pid")
+        if pid in tried:
+            break
+        tried.add(pid)
+        print(f"  Detected a running Drachometer instance (version {version}"
+              f"{f', pid {pid}' if pid else ''}) on port {DASHBOARD_PORT}.")
 
-    # 1) Graceful shutdown (supported by current and newer servers).
-    if request_server_shutdown():
-        if wait_port_closed("127.0.0.1", DASHBOARD_PORT, 6.0):
+        # 1) Graceful shutdown (supported by current and newer servers).
+        if request_server_shutdown() and wait_server_stopped(pid, 6.0):
             print("  Stopped the running instance gracefully.")
             return True
 
-    # 2) Terminate by PID (works for older servers that write a pid file).
-    if pid and terminate_pid(int(pid)):
-        if wait_port_closed("127.0.0.1", DASHBOARD_PORT, 6.0):
+        # 2) Terminate by PID (works for older servers that write a pid file).
+        if pid and terminate_pid(int(pid)) and wait_server_stopped(pid, 6.0):
             print(f"  Stopped the running instance (pid {pid}).")
             return True
 
