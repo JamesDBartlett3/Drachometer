@@ -145,91 +145,6 @@ def purge_old_records(conn: sqlite3.Connection, retention_days: int) -> None:
     conn.commit()
 
 
-def get_transcript_info(transcript_path: str) -> dict:
-    """Extract model, usage, stop_reason, and the user-message count in one pass.
-
-    Sums usage across unique assistant API calls (by message ID) in the
-    last turn (after the final user message).  The transcript contains
-    multiple streaming snapshots per API response (same ``message.id``),
-    so we deduplicate — only the *last* snapshot of each message is kept.
-
-    The user-message count is what ``turn-N`` turn ids are derived from;
-    reading and parsing the transcript once for both jobs halves the cost
-    of every Stop hook on long sessions.
-    """
-    info: dict = {
-        "model": None,
-        "usage": {
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cache_read_input_tokens": 0,
-            "cache_creation_input_tokens": 0,
-        },
-        "stop_reason": None,
-        "turn_count": 0,
-    }
-    try:
-        p = Path(transcript_path)
-        if not p.exists():
-            return info
-
-        # Collect per-message-id usage for the current (last) turn.
-        # On each user message we reset.  Within a turn, multiple API
-        # calls have distinct message IDs; streaming duplicates share
-        # the same ID and we keep the last occurrence.
-        seen: dict[str, dict] = {}   # msg_id -> usage dict
-        model = None
-        stop_reason = None
-        turn_count = 0
-
-        for line in p.read_text(encoding="utf-8").splitlines():
-            line_s = line.strip()
-            if not line_s:
-                continue
-            # One prefilter for both jobs before JSON parsing.
-            if '"type"' not in line_s and '"model"' not in line_s:
-                continue
-            try:
-                obj = json.loads(line_s)
-            except (json.JSONDecodeError, ValueError):
-                continue
-            if not isinstance(obj, dict):
-                continue
-            if obj.get("type") == "user":
-                turn_count += 1
-                seen.clear()
-                model = None
-                stop_reason = None
-                continue
-            msg = obj.get("message") or {}
-            if not msg.get("model"):
-                continue
-            model = msg["model"]
-            stop_reason = msg.get("stop_reason")
-            u = msg.get("usage") or {}
-            msg_id = msg.get("id") or id(line)  # fallback for missing id
-            seen[msg_id] = {
-                "input_tokens": u.get("input_tokens", 0),
-                "output_tokens": u.get("output_tokens", 0),
-                "cache_read_input_tokens": u.get("cache_read_input_tokens", 0),
-                "cache_creation_input_tokens": u.get("cache_creation_input_tokens", 0),
-            }
-
-        # Sum across unique API calls in this turn
-        info["model"] = model
-        info["stop_reason"] = stop_reason
-        info["turn_count"] = turn_count
-        for u in seen.values():
-            info["usage"]["input_tokens"] += u["input_tokens"]
-            info["usage"]["output_tokens"] += u["output_tokens"]
-            info["usage"]["cache_read_input_tokens"] += u["cache_read_input_tokens"]
-            info["usage"]["cache_creation_input_tokens"] += u["cache_creation_input_tokens"]
-    except Exception as exc:
-        hook_log("transcript parse failed", level="warning", error=str(exc),
-                 transcript=transcript_path)
-    return info
-
-
 def get_git_branch(cwd: str) -> str | None:
     try:
         result = subprocess.run(
@@ -277,7 +192,7 @@ def _count_user_messages(transcript: str) -> int | None:
     stall on long agentic sessions. Persists (byte offset, count) per
     transcript path, so when the file has only grown (the normal case) only
     the appended tail is parsed; truncation/rotation falls back to a full
-    parse. Counting rules are identical to get_transcript_info's so the
+    parse. Counting rules are identical to common.read_transcript's so the
     turn-N ids stay consistent between PostToolUse and Stop.
     """
     p = Path(transcript)
@@ -323,11 +238,12 @@ def _count_user_messages(transcript: str) -> int | None:
 
 
 def derive_turn_id(payload: dict, turn_count: int | None = None) -> str:
-    """Stable per-turn ID: ``turn-<user message count>``.
+    """Stable per-turn ID: ``turn-<user line count>``.
 
-    Counts user messages in the transcript with proper JSON parsing so that
-    the string '"type":"user"' appearing inside tool output or assistant
-    content is not mis-counted as a user message boundary. Callers that have
+    Transcripts record tool results as user lines too, so the number grows
+    within a turn and is only a name: which calls belong to a turn is decided
+    by time. Lines are counted with proper JSON parsing so that the string
+    '"type":"user"' inside tool output is not counted. Callers that have
     already parsed the transcript (Stop hooks) pass ``turn_count`` so the
     file is never read twice; everyone else pays only for the transcript
     tail appended since the previous hook run.
@@ -360,14 +276,23 @@ def handle_stop(conn: sqlite3.Connection, payload: dict, machine_id: str,
     git_branch = get_git_branch(cwd) if cwd else None
     transcript = payload.get("transcript_path", "")
     message = payload.get("message") or {}
-    t_info = get_transcript_info(transcript) if transcript else {"model": None, "usage": {}, "stop_reason": None, "turn_count": 0}
-    # The transcript was parsed once above; reuse its user-message count for
-    # the turn id instead of re-reading (and re-parsing) the whole file.
-    turn_id = derive_turn_id(payload, t_info.get("turn_count"))
-    model = t_info["model"] or payload.get("model") or message.get("model")
-    model_id = common.ensure_model_row(conn, model)
-    usage = t_info["usage"] if transcript else (payload.get("usage") or message.get("usage") or {})
-    stop_reason = t_info["stop_reason"] or payload.get("stop_reason") or message.get("stop_reason")
+    calls, user_lines = [], None
+    if transcript:
+        try:
+            path = Path(transcript)
+            calls, user_lines, _ = common.read_finished_transcript(path)
+            # Only a session's first turn can contain copied history, and only
+            # the latest two turns are updated below.
+            if conn.execute("SELECT COUNT(*) FROM turns WHERE session_id = ?"
+                            " AND instr(turn_id, '#') = 0", (session_id,)).fetchone()[0] < 2:
+                calls = common.own_calls(conn, session_id, path, calls)
+        except Exception as exc:  # still record the turn; the server fills it in later
+            hook_log("transcript read failed", level="warning", error=repr(exc),
+                     transcript=transcript)
+    turn_id = derive_turn_id(payload, user_lines)
+    model_id = common.ensure_model_row(conn, payload.get("model") or message.get("model"))
+    usage = payload.get("usage") or message.get("usage") or {}
+    stop_reason = payload.get("stop_reason") or message.get("stop_reason")
 
     # Stop can fire again for the same turn, which moves it to a later hour.
     previous = conn.execute(
@@ -401,15 +326,15 @@ def handle_stop(conn: sqlite3.Connection, payload: dict, machine_id: str,
             NOT EXISTS (SELECT 1 FROM turns WHERE session_id = :session_id)
         )
         ON CONFLICT(session_id, turn_id) DO UPDATE SET
-            stop_reason           = excluded.stop_reason,
+            stop_reason           = COALESCE(excluded.stop_reason, stop_reason),
             recorded_at           = excluded.recorded_at,
-            input_tokens          = excluded.input_tokens,
-            output_tokens         = excluded.output_tokens,
-            cache_read_tokens     = excluded.cache_read_tokens,
-            cache_creation_tokens = excluded.cache_creation_tokens,
+            input_tokens          = MAX(input_tokens, excluded.input_tokens),
+            output_tokens         = MAX(output_tokens, excluded.output_tokens),
+            cache_read_tokens     = MAX(cache_read_tokens, excluded.cache_read_tokens),
+            cache_creation_tokens = MAX(cache_creation_tokens, excluded.cache_creation_tokens),
             cwd                   = excluded.cwd,
             git_branch            = excluded.git_branch,
-            model_id              = excluded.model_id,
+            model_id              = COALESCE(excluded.model_id, model_id),
             machine_id            = excluded.machine_id
     """, {**turn, "model_id": model_id})
 
@@ -417,23 +342,23 @@ def handle_stop(conn: sqlite3.Connection, payload: dict, machine_id: str,
     # Stop, so it belongs to this turn. That includes calls from an interrupted
     # turn, which never gets a Stop of its own. Turn numbers can't be used: they
     # grow with every tool result, so a call's number differs from its turn's.
-    turn_pk, turn["session_start"] = conn.execute(
-        "SELECT id, session_start FROM turns WHERE session_id = ? AND turn_id = ?",
+    turn_pk = conn.execute(
+        "SELECT id FROM turns WHERE session_id = ? AND turn_id = ?",
         (session_id, turn_id),
-    ).fetchone()
+    ).fetchone()[0]
     conn.execute("UPDATE tool_calls SET turn_pk = ? WHERE session_id = ? AND turn_pk IS NULL",
                  (turn_pk, session_id))
-    turn["tool_counts"] = common.update_tool_counts(conn, turn_pk)
+    common.update_tool_counts(conn, turn_pk)
+    changed = common.update_session_usage(conn, machine_id, session_id, calls, latest_only=True)
 
     hour = common.hour_of(now)
     common.refresh_hourly_totals(conn, machine_id, {hour})
     if previous and common.hour_of(previous[0]) != hour:
         common.refresh_hourly_totals(conn, machine_id, {common.hour_of(previous[0])}, force=True)
 
-    if replicate and not common.is_synthetic_session(session_id):
+    if replicate:
         try:
-            mesh.emit_event(conn, machine_id, "turn",
-                            mesh.turn_payload({**turn, "model_key": model}))
+            mesh.emit_turns(conn, [*changed, turn_pk])
         except Exception as exc:
             hook_log("mesh emit failed (turn)", error=str(exc), session_id=session_id)
 

@@ -29,6 +29,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DB_PATH = Path.home() / ".claude" / "drachometer.db"
 SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
 PID_PATH = Path.home() / ".claude" / "drachometer-dashboard.pid"
+TRANSCRIPT_CHECK_SECONDS = 300
 
 # Optional mesh replication; absence leaves the loopback dashboard server unchanged.
 sys.path.insert(0, str(SCRIPT_DIR))
@@ -571,6 +572,25 @@ def _remove_pid_file():
         pass
 
 
+def _complete_usage() -> None:
+    """Keep recorded usage complete: read what transcripts gained after the
+    hook ran, and at first start repair turns recorded by older releases."""
+    def replicate(conn, turn_ids):
+        if mesh is not None and mesh.is_enabled():
+            mesh.emit_turns(conn, turn_ids, late=True)
+
+    checked: dict = {}
+    while True:
+        try:
+            if DB_PATH.exists():
+                with contextlib.closing(sqlite3.connect(DB_PATH, timeout=5.0)) as conn:
+                    machine_id = common.prepare_database(conn)["machine_id"]
+                    common.catch_up_with_transcripts(conn, machine_id, checked, replicate)
+        except Exception as exc:  # try again next time
+            print(f"Could not read transcripts: {exc}", file=sys.stderr)
+        time.sleep(TRANSCRIPT_CHECK_SECONDS)
+
+
 def main():
     watcher = threading.Thread(target=_watch_db, daemon=True)
     watcher.start()
@@ -601,6 +621,7 @@ def main():
     except OSError:
         sys.exit(0)
     _write_pid_file()
+    threading.Thread(target=_complete_usage, daemon=True).start()
     print(f"Serving dashboard at http://localhost:{PORT}/drachometer-dashboard.html")
     try:
         server.serve_forever()

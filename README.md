@@ -135,8 +135,23 @@ Each **model** row in the dimension table stores:
 
 The installer registers two Claude Code hooks:
 
-- **Stop** — fires after each assistant turn. Reads the transcript file to extract token usage, model, and stop reason. Upserts model metadata into the `models` table, then writes the turn row with the ID of this machine and how often each tool was used, and updates the hourly totals.
+- **Stop** — fires after each assistant turn. Reads the session's transcript to extract token usage, model, and stop reason. Upserts model metadata into the `models` table, then writes the turn row with the ID of this machine and how often each tool was used, and updates the hourly totals.
 - **PostToolUse** — fires after each tool call. Writes a row to the `tool_calls` table. The next Stop in that session attaches it to its turn.
+
+### What counts as usage
+
+Every API call in a session's transcripts counts exactly once, toward the first Stop at or after it. That includes:
+
+- all calls of a turn, not just the last one;
+- **subagents**, which have transcripts of their own;
+- calls by other models, for example a Sonnet subagent of an Opus session. Each model's share of a turn is stored and priced separately, so such a turn has one line per model under Recent Turns but still counts as one turn;
+- turns you interrupted. Their usage counts toward the next turn in the session. If none follows within an hour, they are recorded as a turn of their own.
+
+History that a forked session copied from the original is not counted again.
+
+A turn's final message is often written just after the Stop hook starts, so the hook waits up to one second for it. Every five minutes, the dashboard server also rereads the transcripts that changed and adds whatever is still missing.
+
+**Updating from 0.0.5 or earlier:** those versions recorded only the last API call of each turn, and often nothing at all, so their numbers were far too low. When the new dashboard server first starts, it corrects every recorded turn whose transcript still exists in `~/.claude/projects`. Expect your totals to go up sharply. Turns whose transcript is gone keep their old numbers; Claude Code deletes old transcripts after a while (see its `cleanupPeriodDays` setting).
 
 On first run, the hook also starts a lightweight HTTP server (port 9873) that serves the dashboard and reads directly from the live database.
 The installer now detects the installed version and runs migrations automatically before files are copied.

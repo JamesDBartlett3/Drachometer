@@ -1297,10 +1297,12 @@
       GROUP BY h.machine_id, h.hour
       HAVING SUM(h.turns) > (
         SELECT COUNT(*) FROM turns t
-        WHERE t.machine_id = h.machine_id
+        WHERE t.machine_id = h.machine_id AND instr(t.turn_id, '#') = 0
           AND t.recorded_at >= h.hour || ':' AND t.recorded_at < h.hour || ';');
     CREATE TEMP TABLE usage AS
-      SELECT t.recorded_at, t.machine_id, t.session_id, 1 AS turns,
+      SELECT t.recorded_at, t.machine_id, t.session_id,
+             -- "turn-5#model" holds what turn-5 used of a second model.
+             instr(t.turn_id, '#') = 0 AS turns,
              t.session_start AS session_starts,
              t.input_tokens, t.output_tokens, t.cache_read_tokens, t.cache_creation_tokens,
              t.cwd, t.git_branch, COALESCE(m.model_key, t.model) AS model,
@@ -1316,7 +1318,8 @@
              h.tool_counts, 1
       FROM usage_hourly h
       JOIN purged_hours p ON p.machine_id = h.machine_id AND p.hour = h.hour
-      WHERE h.turns > 0;`;
+      WHERE h.turns + h.input_tokens + h.output_tokens
+            + h.cache_read_tokens + h.cache_creation_tokens > 0;`;
 
       // Every freshly loaded database goes through this before the first query.
       function prepareDb() {
@@ -2668,7 +2671,7 @@
     SELECT t.session_id,
            MIN(t.recorded_at) as first_turn,
            MAX(t.recorded_at) as last_turn,
-           COUNT(*) as turns,
+           SUM(instr(t.turn_id, '#') = 0) as turns,
            SUM(t.input_tokens) as input_tokens,
            SUM(t.output_tokens) as output_tokens,
            SUM(t.cache_read_tokens) as cache_read_tokens,
@@ -2676,7 +2679,8 @@
            MAX(t.cwd) as cwd,
            MAX(t.git_branch) as git_branch,
            MAX(t.machine_id) as machine_id,
-           MAX(COALESCE(m.model_key, t.model)) as model
+           MAX(CASE WHEN instr(t.turn_id, '#') = 0
+               THEN COALESCE(m.model_key, t.model) END) as model
     FROM turns t
     LEFT JOIN models m ON m.id = t.model_id
     ${twt} GROUP BY t.session_id ORDER BY first_turn DESC`);
@@ -3551,7 +3555,7 @@
         </div>
         <div class="mesh-section">
           <h2>Usage history retention</h2>
-          <p class="mesh-msg info">How many days of logged turns and tool calls to keep. Older records are purged automatically as new turns arrive. Leave empty (or 0) to keep everything.</p>
+          <p class="mesh-msg info">How many days of logged turns and tool calls to keep. Older records are purged automatically as new turns arrive; their totals are kept. Leave empty (or 0) to keep everything.</p>
           <div class="mesh-row">
             <input class="mesh-input" id="pref-retention" type="number" min="0" step="1"
               style="width:120px" value="${days === null || days === undefined || days === 0 ? "" : esc(days)}" placeholder="keep all" />

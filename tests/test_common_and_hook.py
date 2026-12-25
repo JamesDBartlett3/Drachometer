@@ -138,61 +138,25 @@ class TranscriptParsingTest(unittest.TestCase):
         p.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return str(p)
 
-    def test_sums_unique_messages_and_counts_turns(self):
+    def test_calls_are_unique_and_user_lines_counted(self):
+        usage = {"input_tokens": 100, "output_tokens": 10,
+                 "cache_read_input_tokens": 5, "cache_creation_input_tokens": 1}
         path = self._transcript([
             line({"type": "user", "message": {"role": "user", "content": "hi"}}),
-            assistant_line("msg-1", "claude-opus-5-5",
-                           {"input_tokens": 100, "output_tokens": 10,
-                            "cache_read_input_tokens": 5, "cache_creation_input_tokens": 1}),
+            assistant_line("msg-1", "claude-opus-5-5", usage),
             # Streaming duplicate of the same message: only the last snapshot counts.
-            assistant_line("msg-1", "claude-opus-5-5",
-                           {"input_tokens": 100, "output_tokens": 25,
-                            "cache_read_input_tokens": 5, "cache_creation_input_tokens": 1}),
-            # A distinct API call within the same turn is summed.
-            assistant_line("msg-2", "claude-opus-5-5",
-                           {"input_tokens": 50, "output_tokens": 5,
-                            "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}),
-            line({"type": "user", "message": {"role": "user", "content": "again"}}),
-            assistant_line("msg-3", "claude-sonnet-5",
-                           {"input_tokens": 7, "output_tokens": 3,
-                            "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}),
+            assistant_line("msg-1", "claude-opus-5-5", {**usage, "output_tokens": 25}),
+            # A tool result that quotes a user line is one line, not two.
+            line({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "content": 'noise with "type": "user" inside'}]}}),
+            assistant_line("msg-2", "claude-sonnet-5", {"input_tokens": 7}),
+            '{"type": "assistant", "message": {"usage"',
         ])
-        info = hook.get_transcript_info(path)
-        self.assertEqual(info["turn_count"], 2)
-        self.assertEqual(info["model"], "claude-sonnet-5")
-        # Current turn only (after the last user message).
-        self.assertEqual(info["usage"]["input_tokens"], 7)
-        self.assertEqual(info["usage"]["output_tokens"], 3)
-
-    def test_user_string_inside_tool_output_is_not_a_turn_boundary(self):
-        tricky = line({
-            "type": "assistant",
-            "message": {"id": "msg-1", "model": "claude-opus-5-5",
-                        "stop_reason": "tool_use",
-                        "usage": {"input_tokens": 9, "output_tokens": 9,
-                                  "cache_read_input_tokens": 0,
-                                  "cache_creation_input_tokens": 0}},
-        })
-        # A tool result whose content embeds the literal user-type JSON would
-        # fool a substring matcher; JSON parsing must not count it.
-        fake_user_in_output = line({
-            "type": "user",
-            "message": {"role": "user", "content": [
-                {"type": "tool_result", "content": 'noise with \\"type\\": \\"user\\" inside'}],
-                        },
-        })
-        path = self._transcript([
-            line({"type": "user", "message": {"role": "user", "content": "hi"}}),
-            tricky,
-            fake_user_in_output,
-        ])
-        info = hook.get_transcript_info(path)
-        self.assertEqual(info["turn_count"], 2)  # the two real user lines
-
-    def test_missing_transcript_returns_empty_info(self):
-        info = hook.get_transcript_info(str(self.tmp / "nope.jsonl"))
-        self.assertEqual(info["turn_count"], 0)
-        self.assertIsNone(info["model"])
+        transcript = common.read_transcript(Path(path))
+        self.assertEqual(transcript.user_lines, 2)
+        self.assertEqual([(c.message_id, c.model, c.tokens) for c in transcript.calls],
+                         [("msg-1", "claude-opus-5-5", (100, 25, 5, 1)),
+                          ("msg-2", "claude-sonnet-5", (7, 0, 0, 0))])
 
     def test_derive_turn_id_prefers_explicit_then_count(self):
         self.assertEqual(hook.derive_turn_id({"turn_id": "turn-7"}), "turn-7")
@@ -335,7 +299,7 @@ class SettingsBackupTest(unittest.TestCase):
 
 class IncrementalTurnCountTest(unittest.TestCase):
     """_count_user_messages must keep O(delta) cost per PostToolUse and stay
-    count-consistent with get_transcript_info across appends."""
+    count-consistent with read_transcript across appends."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -368,7 +332,7 @@ class IncrementalTurnCountTest(unittest.TestCase):
         self.assertEqual(hook._count_user_messages(str(p)), 2)
 
         # A full parse (the Stop path) must agree with the incremental count.
-        self.assertEqual(hook.get_transcript_info(str(p))["turn_count"], 2)
+        self.assertEqual(common.read_transcript(p).user_lines, 2)
 
     def test_trailing_partial_line_is_not_counted_and_not_skipped(self):
         p = self._write(self._user_line("a") + "\n")

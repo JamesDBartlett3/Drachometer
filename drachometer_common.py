@@ -17,6 +17,7 @@ copies all files into one place), so the copies can never diverge again.
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import os
@@ -25,10 +26,13 @@ import socket
 import sqlite3
 import stat
 import tempfile
+import time
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
+from typing import NamedTuple
 
 # Offline fallback pricing (USD per 1M tokens), kept in sync with
 # drachometer-pricing.json. Overlaid at import by the values from the pricing
@@ -523,6 +527,7 @@ def _link_tool_calls(conn: sqlite3.Connection) -> None:
                SELECT t.id FROM turns t
                WHERE t.session_id = tool_calls.session_id
                  AND t.recorded_at >= tool_calls.recorded_at
+                 AND instr(t.turn_id, '#') = 0
                ORDER BY t.recorded_at, t.id LIMIT 1)"""
     )
 
@@ -593,7 +598,7 @@ def refresh_hourly_totals(conn: sqlite3.Connection, machine_id: str,
     rows = conn.execute(
         f"""SELECT t.recorded_at, COALESCE(m.model_key, t.model, ''), COALESCE(t.cwd, ''),
                    COALESCE(t.git_branch, ''), t.session_id, t.tool_counts,
-                   t.session_start, t.input_tokens, t.output_tokens,
+                   instr(t.turn_id, '#') = 0, t.session_start, t.input_tokens, t.output_tokens,
                    t.cache_read_tokens, t.cache_creation_tokens
             FROM turns t LEFT JOIN models m ON m.id = t.model_id WHERE {where}""", params)
     live: dict[str, dict[tuple, list]] = {}
@@ -602,7 +607,7 @@ def refresh_hourly_totals(conn: sqlite3.Connection, machine_id: str,
             continue
         total = live.setdefault(hour_of(recorded_at), {}).setdefault(
             (model, cwd, branch), [0, 0, 0, 0, 0, 0, Counter()])
-        for i, value in enumerate((1, *counts)):
+        for i, value in enumerate(counts):
             total[i] += value or 0
         total[6].update(decode_tool_counts(tools))
 
@@ -670,10 +675,302 @@ def save_totals_before_purge(conn: sqlite3.Connection, cutoff: str) -> None:
         if machine_id:
             hours.setdefault(machine_id, set()).add(hour)
     for machine_id, machine_hours in hours.items():
-        ordered = sorted(machine_hours)
-        for i in range(0, len(ordered), 200):  # stay below SQLite's variable limit
-            refresh_hourly_totals(conn, machine_id, set(ordered[i:i + 200]),
-                                  stand_in=machine_id != local)
+        _refresh_hours(conn, machine_id, machine_hours, stand_in=machine_id != local)
+
+
+def _refresh_hours(conn: sqlite3.Connection, machine_id: str, hours: set[str],
+                   stand_in: bool = False) -> None:
+    ordered = sorted(hours)
+    for i in range(0, len(ordered), 200):  # stay below SQLite's variable limit
+        refresh_hourly_totals(conn, machine_id, set(ordered[i:i + 200]), stand_in=stand_in)
+
+
+# --------------------------------------------------------------------------- #
+# Transcripts: what each turn really used
+#
+# Every API call, a subagent's included, is in a transcript with an id and a
+# time. A call belongs to the first turn of its session recorded at or after it,
+# the same rule as for tool calls. Applying it again finds what was missing the
+# first time, so the hook, the dashboard server, and the repair of turns
+# recorded by releases up to 0.0.5 (which counted only a turn's last call) all
+# share the code below.
+#
+# A turn has one row for its main model. Usage by other models, typically
+# subagents, goes into rows named "<turn_id>#<model>", so each is priced
+# correctly. Those rows carry tokens but do not count as turns.
+# --------------------------------------------------------------------------- #
+PROJECTS_DIR = Path.home() / ".claude" / "projects"
+TRANSCRIPTS_READ_KEY = "transcripts_read_at"  # in mesh_meta
+FINAL_MESSAGE_WAIT = 1.0  # seconds; it is often written just after Stop fires
+INTERRUPTED_AFTER = 3600  # seconds without activity before a turn counts as abandoned
+_USAGE_KEYS = ("input_tokens", "output_tokens",
+               "cache_read_input_tokens", "cache_creation_input_tokens")
+
+
+class ApiCall(NamedTuple):
+    message_id: str
+    at: str
+    model: str
+    tokens: tuple[int, ...]
+    stop_reason: str | None
+    subagent: bool
+
+
+class Transcript(NamedTuple):
+    calls: list[ApiCall]
+    user_lines: int  # prompts and tool results; the N in "turn-N"
+    finished: bool  # the latest reply is complete
+
+
+def _transcript_files(path: Path) -> list[Path]:
+    return [path, *sorted((path.with_suffix("") / "subagents").rglob("*.jsonl"))]
+
+
+def _read_transcript_file(path: Path, subagent: bool, calls: dict[str, ApiCall],
+                          until: str) -> tuple[int, bool]:
+    user_lines, finished = 0, False
+    with path.open("rb") as fh:
+        for number, line in enumerate(fh):
+            if b'"usage"' not in line and b'"user"' not in line:
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue  # still being written
+            if not isinstance(entry, dict):
+                continue
+            at = str(entry.get("timestamp") or "").replace("Z", "+00:00")
+            if entry.get("type") == "user":
+                user_lines += 1
+                if at <= until:  # a prompt queued for the next turn is no sign of anything
+                    finished = False
+                continue
+            message = entry.get("message")
+            if not isinstance(message, dict) or not message.get("model"):
+                continue
+            aside = subagent or bool(entry.get("isSidechain"))
+            stop_reason = message.get("stop_reason")
+            if not aside:
+                finished = stop_reason not in (None, "tool_use")
+            usage, model = message.get("usage"), str(message["model"])
+            if not isinstance(usage, dict) or model.startswith("<"):
+                continue  # "<synthetic>" marks an error message, not an API call
+            values = (usage.get(key) for key in _USAGE_KEYS)
+            # A call spans several lines that repeat its id and usage.
+            message_id = str(message.get("id") or f"{path.stem}:{number}")
+            calls[message_id] = ApiCall(
+                message_id, at, model, tuple(v if isinstance(v, int) else 0 for v in values),
+                stop_reason, aside)
+    return user_lines, finished
+
+
+def read_transcript(path: Path, until: str = "9999") -> Transcript:
+    """Every API call of a session, oldest first, including its subagents'."""
+    calls: dict[str, ApiCall] = {}
+    main, *subagents = _transcript_files(path)
+    for file in subagents:
+        try:
+            _read_transcript_file(file, True, calls, until)
+        except OSError:
+            continue
+    user_lines, finished = _read_transcript_file(main, False, calls, until)
+    return Transcript(sorted(calls.values(), key=lambda call: call.at), user_lines, finished)
+
+
+def read_finished_transcript(path: Path) -> Transcript:
+    """Like read_transcript, but gives the turn's final message a moment to arrive."""
+    now, deadline = datetime.now(timezone.utc).isoformat(), time.monotonic() + FINAL_MESSAGE_WAIT
+    size, transcript = -1, Transcript([], 0, False)
+    while True:
+        current = path.stat().st_size
+        if current != size:
+            size, transcript = current, read_transcript(path, now)
+        if transcript.finished or time.monotonic() >= deadline:
+            return transcript
+        time.sleep(0.05)
+
+
+@lru_cache(maxsize=512)
+def _message_ids(path: Path, mtime_ns: int) -> frozenset[str]:
+    return frozenset(call.message_id for call in read_transcript(path).calls)
+
+
+def own_calls(conn: sqlite3.Connection, session_id: str, path: Path,
+              calls: list[ApiCall]) -> list[ApiCall]:
+    """``calls`` without those copied from an earlier session.
+
+    Forking a session copies its history, message ids included, into the new
+    transcript. Those calls were already counted where they were made.
+    """
+    if not calls:
+        return calls
+    first_turn = "SELECT MIN(recorded_at) FROM turns WHERE session_id = ?"
+    ours = conn.execute(first_turn, (session_id,)).fetchone()[0] or "9999"
+    try:
+        began = datetime.fromisoformat(calls[0].at).timestamp()
+    except ValueError:
+        began = 0.0
+    copied: set[str] = set()
+    for other in path.parent.glob("*.jsonl"):
+        try:
+            stat_result = other.stat()
+            if other == path or stat_result.st_mtime < began:
+                continue
+            theirs = conn.execute(first_turn, (other.stem,)).fetchone()[0]
+            if theirs and theirs < ours:
+                copied |= _message_ids(other, stat_result.st_mtime_ns)
+        except OSError:
+            continue
+    return [call for call in calls if call.message_id not in copied]
+
+
+def update_session_usage(conn: sqlite3.Connection, machine_id: str, session_id: str,
+                         calls: list[ApiCall], latest_only: bool = False,
+                         record_interrupted: bool = False) -> list[int]:
+    """Set the usage of this machine's turns in a session from its API calls;
+    returns the ids of the rows that changed. Does not commit.
+
+    Usage only ever grows: a transcript that was trimmed, or whose older turns
+    were purged here, must not lower what was recorded. ``latest_only`` stops at
+    the last two turns, the only ones that can still change while a session
+    runs. ``record_interrupted`` gives calls after the last turn a turn of their
+    own once they are old enough that no Stop will follow.
+    """
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    turns, extras = [], {}
+    for row in conn.execute(
+        """SELECT t.id, t.turn_id, t.recorded_at, t.machine_id, COALESCE(m.model_key, t.model),
+                  t.cwd, t.git_branch, t.input_tokens, t.output_tokens,
+                  t.cache_read_tokens, t.cache_creation_tokens
+           FROM turns t LEFT JOIN models m ON m.id = t.model_id
+           WHERE t.session_id = ? ORDER BY t.recorded_at, t.id""", (session_id,)
+    ):
+        if "#" in row[1]:
+            extras.setdefault(row[1].split("#", 1)[0], []).append(row)
+        else:
+            turns.append(row)
+    if not turns:
+        return []
+
+    purged_before = get_meta(conn, PURGED_BEFORE_KEY) or ""
+    times = [row[2] for row in turns]
+    by_turn: dict[int, list[ApiCall]] = {}
+    for call in calls:
+        if call.at >= purged_before:  # older ones are in the hourly totals
+            by_turn.setdefault(bisect.bisect_left(times, call.at), []).append(call)
+
+    changed: dict[int, str] = {}  # turns.id -> recorded_at
+    unclaimed = by_turn.pop(len(turns), [])
+    abandoned = datetime.fromtimestamp(time.time() - INTERRUPTED_AFTER, timezone.utc).isoformat()
+    if record_interrupted and unclaimed and unclaimed[-1].at < abandoned \
+            and turns[-1][3] == machine_id:
+        by_turn[len(turns)] = unclaimed
+        turns.append(_insert_interrupted_turn(conn, session_id, turns[-1], unclaimed))
+        changed[turns[-1][0]] = turns[-1][2]
+
+    for index in range(max(0, len(turns) - 2) if latest_only else 0, len(turns)):
+        turn_pk, turn_id, recorded_at, owner, model, cwd, branch, *stored = turns[index]
+        used = by_turn.get(index)
+        if not used or owner != machine_id:
+            continue
+        others = extras.get(turn_id, [])
+        by_model: dict[str, list[int]] = {}
+        for call in used:
+            total = by_model.setdefault(call.model, [0, 0, 0, 0])
+            for i, value in enumerate(call.tokens):
+                total[i] += value
+        grew = sum(map(sum, by_model.values())) > sum(stored) + sum(sum(o[7:]) for o in others)
+        if not grew and all(other[2] == recorded_at for other in others):
+            continue
+        main_calls = [call for call in used if not call.subagent]
+        if not (model and (model in by_model and sum(stored) or not main_calls)):
+            model = (main_calls or used)[-1].model
+        conn.execute(
+            """UPDATE turns SET input_tokens = ?, output_tokens = ?, cache_read_tokens = ?,
+                      cache_creation_tokens = ?, model_id = ?, stop_reason = COALESCE(stop_reason, ?)
+               WHERE id = ?""",
+            (*by_model.pop(model, (0, 0, 0, 0)), ensure_model_row(conn, model),
+             main_calls[-1].stop_reason if main_calls else None, turn_pk))
+        changed[turn_pk] = recorded_at
+        for other_model, tokens in by_model.items():
+            row = (session_id, f"{turn_id}#{other_model}", recorded_at, *tokens, cwd, branch,
+                   ensure_model_row(conn, other_model), machine_id)
+            conn.execute(
+                """INSERT INTO turns (session_id, turn_id, recorded_at, input_tokens, output_tokens,
+                       cache_read_tokens, cache_creation_tokens, cwd, git_branch, model_id,
+                       machine_id, tool_counts, session_start)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 0)
+                   ON CONFLICT(session_id, turn_id) DO UPDATE SET
+                       recorded_at           = excluded.recorded_at,
+                       input_tokens          = excluded.input_tokens,
+                       output_tokens         = excluded.output_tokens,
+                       cache_read_tokens     = excluded.cache_read_tokens,
+                       cache_creation_tokens = excluded.cache_creation_tokens""", row)
+            changed[conn.execute("SELECT id FROM turns WHERE session_id = ? AND turn_id = ?",
+                                 row[:2]).fetchone()[0]] = recorded_at
+    _refresh_hours(conn, machine_id, {hour_of(at) for at in changed.values()})
+    return list(changed)
+
+
+def _insert_interrupted_turn(conn: sqlite3.Connection, session_id: str, previous: tuple,
+                             calls: list[ApiCall]) -> tuple:
+    """Record a turn that never got a Stop, with the tool calls it made."""
+    last_tool = conn.execute(
+        "SELECT MAX(recorded_at) FROM tool_calls WHERE session_id = ? AND turn_pk IS NULL",
+        (session_id,)).fetchone()[0]
+    row = (f"interrupted-{calls[0].message_id}", max(calls[-1].at, last_tool or ""), previous[3])
+    cwd, branch = previous[5:7]
+    turn_pk = conn.execute(
+        """INSERT INTO turns (session_id, turn_id, recorded_at, machine_id, cwd, git_branch,
+               stop_reason, session_start) VALUES (?, ?, ?, ?, ?, ?, 'interrupted', 0)""",
+        (session_id, *row, cwd, branch)).lastrowid
+    conn.execute("UPDATE tool_calls SET turn_pk = ? WHERE session_id = ? AND turn_pk IS NULL",
+                 (turn_pk, session_id))
+    update_tool_counts(conn, turn_pk)
+    return (turn_pk, *row, None, cwd, branch, 0, 0, 0, 0)
+
+
+def catch_up_with_transcripts(conn: sqlite3.Connection, machine_id: str, checked: dict,
+                              on_change=None) -> int:
+    """Complete the usage of recorded sessions from their transcripts; returns
+    the number of rows changed.
+
+    Covers what the hook could not see: a message written after it ran, a turn
+    that was interrupted for good, and turns recorded by older releases. Only
+    transcripts changed since the last pass are read. ``checked`` remembers
+    them between passes; ``on_change(conn, turn_ids)`` runs before each commit.
+    """
+    now = time.time()
+    last = float(get_meta(conn, TRANSCRIPTS_READ_KEY) or 0)
+    sessions = {row[0] for row in conn.execute(
+        "SELECT DISTINCT session_id FROM turns WHERE machine_id = ?", (machine_id,))}
+    total, complete = 0, True
+    for path in PROJECTS_DIR.glob("*/*.jsonl"):
+        if path.stem not in sessions:
+            continue
+        try:
+            stats = [file.stat() for file in _transcript_files(path)]
+            modified = max(s.st_mtime for s in stats)
+            state = (sum(s.st_size for s in stats), now - modified > INTERRUPTED_AFTER)
+            if modified < last - 2 * INTERRUPTED_AFTER or checked.get(path) == state:
+                continue
+            calls = own_calls(conn, path.stem, path, read_transcript(path).calls)
+            changed = update_session_usage(conn, machine_id, path.stem, calls,
+                                           record_interrupted=True)
+            if changed and on_change:
+                on_change(conn, changed)
+            conn.commit()
+        except (OSError, sqlite3.Error):
+            conn.rollback()
+            complete = False
+            continue
+        checked[path] = state
+        total += len(changed)
+    if complete and (total or now - last > INTERRUPTED_AFTER):
+        set_meta(conn, TRANSCRIPTS_READ_KEY, str(now))
+        conn.commit()
+    return total
 
 
 def _write_backup(path: Path) -> None:

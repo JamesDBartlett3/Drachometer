@@ -142,6 +142,17 @@ class UsageQueryTest(unittest.TestCase):
                          [("2026-01-01T08:00:00+00:00", '{"Bash":3}'),
                           ("2026-01-01T09:00:00+00:00", '{"Bash":3}')])
 
+    def test_a_second_model_adds_usage_but_no_turn(self):
+        at = "2026-01-01T08:00:00+00:00"
+        self._turn("a", "s", at)
+        self._turn("a", "s", at, number="1#claude-sonnet-5-6", tokens=500)
+        self.conn.execute("UPDATE turns SET model = turn_id")  # two rows in the totals
+        common.refresh_hourly_totals(self.conn, "a")
+        columns = "SUM(turns), SUM(input_tokens), SUM(session_starts), MAX(is_total)"
+        self.assertEqual(self._usage(columns), [(1, 510, 1, 0)])
+        self.conn.execute("DELETE FROM turns")
+        self.assertEqual(self._usage(columns), [(1, 510, 1, 1)])
+
     def test_turns_newer_than_the_totals_count(self):
         self._turn("a", "s1", "2026-01-01T08:00:00+00:00")
         common.refresh_hourly_totals(self.conn, "a")

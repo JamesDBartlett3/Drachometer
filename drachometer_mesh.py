@@ -480,11 +480,13 @@ def turn_payload(row: dict) -> dict:
 # --------------------------------------------------------------------------- #
 # Event application (idempotent projection into base tables)
 # --------------------------------------------------------------------------- #
-def _turn_rank(recorded_at, machine_id, tool_counts, canonical: str) -> tuple:
+def _turn_rank(p: dict) -> tuple:
     """Order competing versions of one turn the same way on every node: the
-    latest recording wins, then the one that counted more tool calls."""
-    calls = sum(common.decode_tool_counts(tool_counts).values())
-    return (recorded_at or "", bool(machine_id), calls, canonical)
+    latest recording wins, then the one that counted more usage."""
+    tokens = sum(p[k] for k in ("input_tokens", "output_tokens", "cache_read_tokens",
+                                "cache_creation_tokens"))
+    calls = sum(common.decode_tool_counts(p["tool_counts"]).values())
+    return (p["recorded_at"] or "", bool(p["machine_id"]), tokens, calls, _canonical(p))
 
 
 _TURN_QUERY = """
@@ -509,10 +511,7 @@ def _project_turn(conn: sqlite3.Connection, p: dict) -> bool:
                       (p["session_id"], p["turn_id"]))
     if held:
         ours = turn_payload(held[0])
-        rank_ours = _turn_rank(ours["recorded_at"], ours["machine_id"], ours["tool_counts"],
-                               _canonical(ours))
-        if rank_ours >= _turn_rank(p["recorded_at"], p["machine_id"], p["tool_counts"],
-                                   _canonical(p)):
+        if _turn_rank(ours) >= _turn_rank(p):
             if ours["recorded_at"] > p["recorded_at"]:
                 _record_metric("conflicts")
                 log(
@@ -745,6 +744,20 @@ def record_compaction_watermark(conn: sqlite3.Connection, cutoff: str) -> None:
 # Backfill / import -- give pre-mesh history (or a foreign database) an oplog
 # representation so it can replicate.
 # --------------------------------------------------------------------------- #
+def emit_turns(conn: sqlite3.Connection, turn_ids: list[int], late: bool = False) -> None:
+    """Emit events for these ``turns`` rows. ``late`` keeps turns completed
+    long after they ran out of the propagation times."""
+    marks = ", ".join("?" * len(turn_ids))
+    for row in _turn_rows(conn, f"WHERE t.id IN ({marks}) ORDER BY t.recorded_at, t.id",
+                          tuple(turn_ids)):
+        if is_synthetic_session(row["session_id"]):
+            continue
+        event_id = emit_event(conn, row["machine_id"], "turn", turn_payload(row))
+        if late:
+            with _RUNTIME_LOCK:
+                _RUNTIME["prop_recorded"].add(event_id)
+
+
 def backfill(conn: sqlite3.Connection, origin_node: str) -> int:
     """Synthesize an event for every turn in the database. Idempotent.
 
@@ -1952,7 +1965,18 @@ def _update_liveness_and_propagation(cfg: dict, registry: _PeerRegistry) -> None
             ).fetchall()
     except sqlite3.Error:
         return
-    _record_propagations(rows, peer_has, now)
+    _record_propagations(_newly_recorded(rows), peer_has, now)
+
+
+def _newly_recorded(rows: list[tuple]) -> list[tuple]:
+    """Drop events that complete an earlier turn: they carry that turn's time,
+    which says nothing about how fast they spread. ``rows`` is newest first."""
+    fresh, latest = [], ""
+    for event_id, created_at in reversed(rows):
+        if created_at > latest:
+            fresh.append((event_id, created_at))
+            latest = created_at
+    return fresh
 
 
 def _existing_propagation_ids(conn: sqlite3.Connection, node_id: str) -> set[str]:
