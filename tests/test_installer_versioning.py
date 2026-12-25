@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +12,80 @@ ROOT = Path(__file__).resolve().parent.parent
 SPEC = importlib.util.spec_from_file_location("drachometer_install", ROOT / "drachometer-install.py")
 installer = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(installer)
+
+
+class ExistingInstallationTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def test_settings_with_a_byte_order_mark_are_accepted(self):
+        # Windows PowerShell 5 saves UTF-8 files that way.
+        path = self.tmp / "settings.json"
+        path.write_text('{"model": "opus", "hooks": {}}', encoding="utf-8-sig")
+        with mock.patch.object(installer, "SETTINGS_PATH", path):
+            self.assertEqual(installer.read_settings_or_exit()["model"], "opus")
+            self.assertFalse(installer.migrate_settings_for_server_changes())
+
+    def test_failed_migration_leaves_nothing_behind(self):
+        db = self.tmp / "drachometer.db"
+        migrations = self.tmp / "migrations"
+        migrations.mkdir()
+        (migrations / "101_bad.sql").write_text(
+            "BEGIN IMMEDIATE; CREATE TABLE half (id INTEGER); INSERT INTO missing VALUES (1); COMMIT;",
+            encoding="utf-8")
+        (migrations / "102_good.sql").write_text(
+            "BEGIN IMMEDIATE; CREATE TABLE whole (id INTEGER); COMMIT;", encoding="utf-8")
+        conn = sqlite3.connect(db)
+        self.addCleanup(conn.close)
+        conn.execute("CREATE TABLE turns (id INTEGER PRIMARY KEY)")
+        conn.commit()
+        with mock.patch.object(installer, "DB_PATH", db), \
+                mock.patch.object(installer, "__file__", str(self.tmp / "install.py")), \
+                mock.patch("builtins.print"):
+            installer.apply_sql_migrations()
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+        self.assertIn("whole", tables)
+        self.assertNotIn("half", tables)
+        self.assertEqual([row[0] for row in conn.execute("SELECT version FROM schema_migrations")],
+                         ["102_good.sql"])
+
+
+class RunningInstanceTest(unittest.TestCase):
+    """Stopping servers, against a simulated port that several may share."""
+
+    def _stop(self, pids: list, *, polite: bool = True, killable: bool = True) -> tuple:
+        running = list(pids)  # the first one answers
+
+        def shutdown():
+            return bool(polite and running and running.pop(0))
+
+        def kill(pid):
+            if killable and pid in running:
+                running.remove(pid)
+                return True
+            return False
+
+        clock = iter(range(1000))
+        with mock.patch.multiple(
+                installer, is_port_open=lambda *a: bool(running), read_pid_file=lambda: None,
+                query_running_health=lambda *a: {"version": "0.0.5", "pid": running[0]} if running else None,
+                request_server_shutdown=shutdown, terminate_pid=kill), \
+                mock.patch.object(installer.time, "sleep"), \
+                mock.patch.object(installer.time, "time", lambda: next(clock)), \
+                mock.patch.object(installer.sys, "stdin", mock.Mock(isatty=lambda: False)), \
+                mock.patch("builtins.print"):
+            return installer.stop_running_instance(force=False), running
+
+    def test_every_server_on_the_port_is_stopped(self):
+        for pids in ([], [11], [11, 22], [11, 22, 33]):
+            for polite in (True, False):
+                with self.subTest(pids=pids, polite=polite):
+                    self.assertEqual(self._stop(pids, polite=polite), (True, []))
+
+    def test_a_server_that_cannot_be_stopped_is_reported(self):
+        self.assertEqual(self._stop([11, 22], polite=False, killable=False), (False, [11, 22]))
 
 
 class InstallerVersioningTest(unittest.TestCase):
