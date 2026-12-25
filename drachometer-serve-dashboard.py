@@ -8,19 +8,25 @@ join, leave, live status) and let the installer detect and gracefully stop a
 prior running instance before it overwrites files.
 """
 
+import ipaddress
 import json
 import os
+import re
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from socketserver import ThreadingMixIn
 from pathlib import Path
+from urllib.parse import urlparse
 
 PORT = 9873
 SCRIPT_DIR = Path(__file__).resolve().parent
 DB_PATH = Path.home() / ".claude" / "drachometer.db"
+SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
 PID_PATH = Path.home() / ".claude" / "drachometer-dashboard.pid"
 
 # Optional mesh replication; absence leaves the loopback dashboard server unchanged.
@@ -29,6 +35,137 @@ try:
     import drachometer_mesh as mesh
 except Exception:
     mesh = None
+
+# Shared atomic settings.json writer (ships in the same install directory).
+import drachometer_common as common  # noqa: E402
+
+# -- request provenance ------------------------------------------------------ #
+# The server binds 127.0.0.1 only, but the browser is the vector: any web page
+# in any local browser can no-preflight-POST these endpoints (CSRF), and DNS
+# rebinding makes an attacker's page *be* a same-host client with a hostile
+# Host header. So every request must carry a loopback Host, and everything a
+# browser could send (all POSTs, the DB download) must additionally prove
+# same-origin. This closes the origin check deferred in todo.md.
+_ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+_ALLOWED_ORIGINS = {f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"}
+
+
+# -- repository root + full-name resolution (for the Repositories tab) ------- #
+# The dashboard groups usage by repository root rather than raw cwd, so a
+# repo's subdirectories roll up into the repo. Only the server can ask git
+# (the dashboard is a browser page), so it exposes /api/repo-roots. Results
+# are cached for the life of the process: a directory's repo root essentially
+# never changes, and re-running git on every reload would be wasteful.
+_repo_root_cache: dict[str, str | None] = {}
+_repo_root_lock = threading.Lock()
+
+
+def _resolve_repo_root(cwd: str) -> str | None:
+    """Return the git repository containing ``cwd``, or None if it is not
+    inside one (including nonexistent paths, e.g. directories on other mesh
+    nodes -- the dashboard falls back to its own grouping for those)."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def _resolve_repo_roots(cwds: list) -> dict:
+    roots: dict[str, str | None] = {}
+    uncached: list[str] = []
+    with _repo_root_lock:
+        for cwd in cwds:
+            if cwd in _repo_root_cache:
+                roots[cwd] = _repo_root_cache[cwd]
+            else:
+                uncached.append(cwd)
+    if uncached:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            resolved = dict(zip(uncached, pool.map(_resolve_repo_root, uncached)))
+        with _repo_root_lock:
+            _repo_root_cache.update(resolved)
+        roots.update(resolved)
+    return roots
+
+
+# Full names (owner/repo, from the origin remote) resolve per repo *root*, so
+# every cwd inside the same repo shares one cached answer.
+_repo_name_cache: dict[str, str | None] = {}
+_repo_name_lock = threading.Lock()
+
+
+def _repo_full_name_from_url(url: str | None) -> str | None:
+    """Extract ``owner/name`` from a git remote URL (https, ssh, or the
+    scp-like ``git@host:owner/name.git`` form). Returns None for anything that
+    does not look like a hosted owner/name repository (local paths, bare
+    hosts, file remotes)."""
+    if not url:
+        return None
+    url = url.strip()
+    scp = re.match(r"^[^/@:]+@[^:/]+:(?P<path>.+?)/?$", url)
+    if scp:
+        path = scp.group("path")
+    elif "://" in url:
+        try:
+            parsed = urlparse(url)
+        except ValueError:
+            return None
+        if parsed.scheme == "file":  # a local mirror, not a hosted repo
+            return None
+        path = parsed.path
+    else:
+        return None
+    segments = [seg for seg in path.split("/") if seg]
+    if len(segments) < 2:
+        return None
+    repo = segments[-1]
+    if repo.endswith(".git"):
+        repo = repo[: -len(".git")]
+    if not repo:
+        return None
+    # Hosted git servers may nest (GitLab subgroups); the last two segments
+    # are always the owning namespace and the repository itself.
+    return f"{segments[-2]}/{repo}"
+
+
+def _resolve_repo_name(root: str) -> str | None:
+    """The repository's full name (e.g. ``owner/name``) from its origin
+    remote, or None when the repo has no origin or its URL does not name a
+    hosted repository."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", root, "remote", "get-url", "origin"],
+            capture_output=True, text=True, timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return _repo_full_name_from_url(proc.stdout)
+
+
+def _resolve_repo_names(roots_by_cwd: dict) -> dict:
+    """Full names for the given cwd->root mapping, keyed by cwd like
+    ``_resolve_repo_roots``' result. cwd entries without a root get None."""
+    with _repo_name_lock:
+        needed = [r for r in set(roots_by_cwd.values()) if r and r not in _repo_name_cache]
+    if needed:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            resolved = dict(zip(needed, pool.map(_resolve_repo_name, needed)))
+        with _repo_name_lock:
+            _repo_name_cache.update(resolved)
+    return {
+        cwd: _repo_name_cache.get(root) if root else None
+        for cwd, root in roots_by_cwd.items()
+    }
 
 
 def _app_version() -> str:
@@ -112,9 +249,91 @@ class Handler(SimpleHTTPRequestHandler):
         except (json.JSONDecodeError, ValueError):
             return {}
 
+    def _host_allowed(self) -> bool:
+        return self.headers.get("Host", "") in _ALLOWED_HOSTS
+
+    def _same_origin(self) -> bool:
+        """True when the request provably originates from the dashboard page.
+
+        Browsers attach ``Sec-Fetch-Site`` to every request and ``Origin`` to
+        (at least) all POSTs, so a cross-site page fails both checks. A request
+        with neither header cannot come from a browser and is rejected too --
+        non-browser callers (the installer, curl) must send ``Origin``.
+        ponytail: this also blocks direct address-bar downloads of
+        /drachometer.db (``Sec-Fetch-Site: none``) and pre-2020 browsers
+        without Fetch Metadata; the dashboard needs a modern browser anyway.
+        """
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            return origin in _ALLOWED_ORIGINS
+        site = self.headers.get("Sec-Fetch-Site")
+        if site is not None:
+            return site == "same-origin"
+        return False
+
+    # -- user preferences (stored in ~/.claude/settings.json) --------------- #
+    # The retention key lives at the top level of settings.json because that is
+    # where the hook already looks for it (token_usage_retention_days).
+    def _read_preferences(self) -> dict:
+        try:
+            settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            settings = {}
+        if not isinstance(settings, dict):
+            settings = {}
+        retention = settings.get("token_usage_retention_days")
+        by_name = bool(settings.get("group_repos_by_name"))
+        return {"token_usage_retention_days": retention, "group_repos_by_name": by_name}
+
+    def _write_preferences(self, body: dict) -> dict:
+        # Merge-style: only keys present in the body change, so saving the
+        # repo-grouping toggle does not clobber retention (and vice versa).
+        updates: dict = {}
+        if "token_usage_retention_days" in body:
+            value = body.get("token_usage_retention_days")
+            if value is None or value == "":
+                days = None  # empty clears the preference (keep everything)
+            else:
+                try:
+                    days = int(str(value).strip())
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": "retention must be a non-negative number of days"}
+                if days < 0:
+                    return {"ok": False, "error": "retention must be a non-negative number of days"}
+                if days == 0:
+                    # 0 means "keep everything" (a 0-day cutoff would purge all
+                    # records), so store it the same as cleared.
+                    days = None
+            updates["token_usage_retention_days"] = days
+        if "group_repos_by_name" in body:
+            updates["group_repos_by_name"] = bool(body.get("group_repos_by_name"))
+        try:
+            if SETTINGS_PATH.exists():
+                settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+            else:
+                settings = {}
+            if not isinstance(settings, dict):
+                settings = {}
+            for key, value in updates.items():
+                if value is None:
+                    settings.pop(key, None)
+                else:
+                    settings[key] = value
+            common.write_json_atomic(SETTINGS_PATH, settings)
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, **updates}
+
     # -- routing ------------------------------------------------------------ #
     def do_GET(self):
         path = self.path.split("?")[0]
+
+        if not self._host_allowed():
+            self.send_error(403, "Forbidden host")
+            return
+        if path == "/drachometer.db" and not self._same_origin():
+            self.send_error(403, "Cross-origin database download")
+            return
 
         if path == "/drachometer.db":
             if DB_PATH.exists():
@@ -153,10 +372,44 @@ class Handler(SimpleHTTPRequestHandler):
                 self._send_json({"available": True, "error": str(exc), "meshes": []})
             return
 
+        if path == "/mesh/api/interfaces":
+            # Detected NICs/subnets plus the current listener binding, for the
+            # dashboard's listen-interface selector.
+            if not mesh:
+                self._send_json({"available": False}, status=200)
+                return
+            try:
+                cfg = mesh.load_config() or {}
+                interfaces = [
+                    {"ip": ip, "prefix": prefix,
+                     "subnet": str(ipaddress.ip_network(f"{ip}/{prefix}", strict=False))}
+                    for ip, prefix in mesh.list_local_interfaces()
+                ]
+                self._send_json({
+                    "available": True,
+                    "interfaces": interfaces,
+                    "listen_host": cfg.get("listen_host", "0.0.0.0"),
+                    "listen_port": int(cfg.get("listen_port", mesh.DEFAULT_PORT)),
+                })
+            except Exception as exc:
+                self._send_json({"available": True, "error": str(exc), "interfaces": []})
+            return
+
+        if path == "/api/preferences":
+            self._send_json(self._read_preferences())
+            return
+
         super().do_GET()
 
     def do_POST(self):
         path = self.path.split("?")[0]
+
+        if not self._host_allowed():
+            self.send_error(403, "Forbidden host")
+            return
+        if not self._same_origin():
+            self.send_error(403, "Cross-origin request")
+            return
 
         if path == "/shutdown":
             self._send_json({"ok": True, "stopping": True})
@@ -196,10 +449,27 @@ class Handler(SimpleHTTPRequestHandler):
                 if path == "/mesh/api/leave":
                     self._send_json({"ok": True, **mesh.leave_mesh()})
                     return
+                if path == "/mesh/api/listen":
+                    self._send_json(mesh.set_listen_host(body.get("listen_host")))
+                    return
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=500)
                 return
             self._send_json({"ok": False, "error": "unknown endpoint"}, status=404)
+            return
+
+        if path == "/api/repo-roots":
+            cwds = self._read_json_body().get("cwds")
+            if not isinstance(cwds, list):
+                self._send_json({"ok": False, "error": "cwds must be a list"}, status=400)
+                return
+            valid = [c for c in cwds if isinstance(c, str) and c][:500]
+            roots = _resolve_repo_roots(valid)
+            self._send_json({"ok": True, "roots": roots, "names": _resolve_repo_names(roots)})
+            return
+
+        if path == "/api/preferences":
+            self._send_json(self._write_preferences(self._read_json_body()))
             return
 
         self.send_error(404, "Not found")
