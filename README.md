@@ -82,7 +82,7 @@ That's it. Usage is logged automatically from that point on.
 Displayed in a tabbed interface (Repositories / Folders / Sessions / Recent Turns); the active tab persists across reloads.
 
 - **Repositories** — token usage and cost rolled up to the repository level; expand a repo to see the same stats per git branch. Turns are grouped by repository root (resolved via git), so work done in a repo's subdirectories rolls up into that repo instead of appearing as separate entries. Directories outside any git repository are not listed; folders this machine cannot check (deleted, or recorded on another mesh machine) are listed by path. Optionally, Preferences can group repositories by their full name (`owner/repo`, taken from each repo's origin remote), so clones of the same repository in different locations merge into one row
-- **Folders** — the directory hierarchy as a tree with usage rolled up at every level, fully expanded until you collapse a folder. Each tree starts at the lowest folder that contains everything in it; the folders above that one are listed in small print over its name
+- **Folders** — the directory hierarchy as a tree with usage rolled up at every level, fully expanded until you collapse a folder. Each tree starts at the lowest folder that contains everything in it; the folders above that one are listed in small print over its name. Click the name of a repository to see its branches in the Repositories view
 - **Sessions** — cost, tokens, model, directory, and branch per session, plus the machine it ran on when the database holds more than one
 - **Recent Turns** — last 50 turns with full token breakdown
 

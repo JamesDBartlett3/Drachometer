@@ -885,6 +885,17 @@
         font-size: 10px;
         line-height: 1.5;
       }
+      .folder-repo {
+        padding: 0;
+        border: 0;
+        background: none;
+        font: inherit;
+        color: var(--accent);
+        cursor: pointer;
+      }
+      .folder-repo:hover {
+        text-decoration: underline;
+      }
       tr.branch-row td {
         color: var(--muted);
         background: rgba(0, 0, 0, 0.15);
@@ -1639,7 +1650,10 @@
 
       // --- Repositories matrix: usage rolled up per repo, expandable to branches ---
       function normPath(p) {
-        return (p || "").replace(/\\/g, "/").replace(/\/+$/, "");
+        return (p || "")
+          .replace(/\\/g, "/")
+          .replace(/\/+$/, "")
+          .replace(/^[a-z]:/, (drive) => drive.toUpperCase()); // some editors report "c:"
       }
 
       function blankAgg() {
@@ -1774,9 +1788,12 @@
               ? full.slice(full.indexOf("/") + 1)
               : repoKey.split("/").filter(Boolean).pop(),
             branches: Object.create(null),
+            folders: new Set(), // where it is on disk; clones can share a name
             ...blankAgg(),
           });
           addTurn(g, r);
+          // A folder this machine cannot check is a repository if it had a branch.
+          if (repoRoots[anchor] || r.git_branch) g.folders.add(repoRoots[anchor] || anchor);
           const branchKey = r.git_branch || "(no branch)";
           const b = (g.branches[branchKey] ||= { name: branchKey, ...blankAgg() });
           addTurn(b, r);
@@ -1785,6 +1802,13 @@
           ...g,
           branchList: Object.values(g.branches).sort((a, b) => b._cost - a._cost),
         }));
+      }
+
+      // Folder path -> key of its row in the Repositories view.
+      function repoKeysByFolder(turnRows) {
+        return new Map(
+          computeRepoRows(turnRows).flatMap((repo) => [...repo.folders].map((f) => [f, repo.key])),
+        );
       }
 
       // A real button, so the keyboard can reach it. Its clicks bubble up to
@@ -1797,14 +1821,16 @@
       // Redrawing removes the focused button, so focus its replacement.
       function redrawTreeTable(html) {
         const box = tableContainer();
+        const rows = "tr[data-repo-key], tr[data-folder-key]";
         const keyOf = (row) => row.dataset.repoKey ?? row.dataset.folderKey;
-        const row = document.activeElement?.closest("tr.row-toggle");
+        const control = document.activeElement;
+        const row = control?.closest(rows);
         const focused = row && box.contains(row) ? keyOf(row) : null;
         box.innerHTML = html;
         if (focused === null) return;
-        [...box.querySelectorAll("tr.row-toggle")]
+        [...box.querySelectorAll(rows)]
           .find((r) => keyOf(r) === focused)
-          ?.querySelector("button.tree-toggle")
+          ?.querySelector(`button.${control.className}`)
           ?.focus({ preventScroll: true });
       }
 
@@ -1889,19 +1915,23 @@
         return out;
       }
 
-      function folderNameCell(f) {
+      function folderNameCell(f, isRepo) {
         const parents = f.parents?.length
           ? `<sup class="folder-parents">${f.parents.map(esc).join(" &gt; ")}</sup>`
           : "";
-        return `<td class="mono" style="padding-left:${10 + f.level * 16}px">${parents}${treeToggle(f.name, f.children.size > 0, f.open)}${esc(f.name)}</td>`;
+        const name = isRepo
+          ? `<button type="button" class="folder-repo" title="Show the branches of ${esc(f.path)}">${esc(f.name)}</button>`
+          : esc(f.name);
+        return `<td class="mono" style="padding-left:${10 + f.level * 16}px">${parents}${treeToggle(f.name, f.children.size > 0, f.open)}${name}</td>`;
       }
 
       function renderFolderTable() {
         const cols = matrixColumns();
+        const repoKeys = repoKeysByFolder(lastAllTurns);
         const rows = folderTreeToRows(buildFolderTree(lastAllTurns))
           .map(
             (f) => `<tr class="${f.children.size ? "row-toggle" : ""}" data-folder-key="${esc(f.path)}" title="${esc(f.path)}">
-      ${folderNameCell(f)}
+      ${folderNameCell(f, repoKeys.has(f.path))}
       ${usageCells(f)}
     </tr>`,
           )
@@ -2230,7 +2260,7 @@
             .filter(Boolean),
         );
         refreshRepoRoots([...allCwdSet]).then((changed) => {
-          if (changed && activeTableTab === "repos") renderRepoTable();
+          if (changed && ["repos", "folders"].includes(activeTableTab)) renderActiveTable();
         });
 
         // Sessions are listed from the turns themselves, each priced at its own
@@ -2788,8 +2818,35 @@
         else renderTurnsTable();
       }
 
+      function showTableTab(tab) {
+        activeTableTab = tab;
+        localStorage.setItem("ctud_table_tab", tab);
+        document
+          .querySelectorAll("#table-tabs .table-tab")
+          .forEach((b) => b.classList.toggle("active", b.dataset.tableTab === tab));
+        renderActiveTable();
+      }
+
+      // Switches to the Repositories view and shows the branches of the
+      // repository in this folder.
+      function openRepo(folder) {
+        const key = repoKeysByFolder(lastAllTurns).get(folder);
+        if (key === undefined) return;
+        expandState.repos.add(key);
+        showTableTab("repos");
+        const row = [...tableContainer().querySelectorAll("tr[data-repo-key]")].find(
+          (r) => r.dataset.repoKey === key,
+        );
+        let last = row;
+        while (last.nextElementSibling?.matches(".branch-row")) last = last.nextElementSibling;
+        last.scrollIntoView({ block: "nearest" });
+        row.scrollIntoView({ block: "nearest" });
+        row.querySelector("button.tree-toggle").focus({ preventScroll: true });
+      }
+
       // One delegated listener serves all four table tabs: header clicks sort,
-      // matrix row clicks expand/collapse.
+      // matrix row clicks expand/collapse, repository names in the folder tree
+      // lead to the repository.
       tableContainer().addEventListener("click", (e) => {
         const th = e.target.closest("th.sortable");
         if (th) {
@@ -2808,6 +2865,10 @@
           if (expandState.repos.has(key)) expandState.repos.delete(key);
           else expandState.repos.add(key);
           renderRepoTable();
+          return;
+        }
+        if (e.target.closest("button.folder-repo")) {
+          openRepo(e.target.closest("tr").dataset.folderKey);
           return;
         }
         const folderRow = e.target.closest("tr.row-toggle[data-folder-key]");
@@ -2829,13 +2890,7 @@
         .forEach((b) => b.classList.toggle("active", b.dataset.tableTab === activeTableTab));
       document.getElementById("table-tabs").addEventListener("click", (e) => {
         const btn = e.target.closest("button[data-table-tab]");
-        if (!btn) return;
-        activeTableTab = btn.dataset.tableTab;
-        localStorage.setItem("ctud_table_tab", activeTableTab);
-        document
-          .querySelectorAll("#table-tabs .table-tab")
-          .forEach((b) => b.classList.toggle("active", b === btn));
-        renderActiveTable();
+        if (btn) showTableTab(btn.dataset.tableTab);
       });
 
       async function loadDb(arrayBuffer) {

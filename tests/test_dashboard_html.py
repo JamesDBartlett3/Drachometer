@@ -274,14 +274,15 @@ class FolderRowsTest(unittest.TestCase):
             "/home | ▼me 2", "  ▼app 1", "    src 1"])
 
     def test_each_drive_has_its_own_common_folder(self):
-        self.assertEqual(self._rows("C:/a/b", "D:/", "/srv/x/one", "/srv/x/two"), [
-            "D: 1", "C: &gt; a | b 1", "/srv | ▼x 2", "  one 1", "  two 1"])
+        self.assertEqual(self._rows("C:/a/b", "c:\\a\\b", "D:/", "/srv/x/one", "/srv/x/two"), [
+            "D: 1", "C: &gt; a | b 2", "/srv | ▼x 2", "  one 1", "  two 1"])
 
     def test_folder_names_are_escaped(self):
         rows = run_js(self, "".join(map(js, ("esc", "treeToggle", "folderNameCell"))) + f"""
             const f = {{ name: {json.dumps(HOSTILE)}, parents: [{json.dumps(HOSTILE)}],
-                         children: new Map(), level: 0 }};
-            console.log(JSON.stringify(folderNameCell(f)));""")
+                         path: {json.dumps(HOSTILE)}, children: new Map(), level: 0 }};
+            console.log(JSON.stringify(folderNameCell(f) + folderNameCell(f, true)));""")
+        self.assertIn("folder-repo", rows)
         self.assertNotIn("<img", rows)
         self.assertNotIn("<script", rows)
 
@@ -326,7 +327,8 @@ globalThis.fetch = async (url, options) => {{
   }}
   const rows = computeRepoRows(cwds.map((cwd) => ({{ cwd, git_branch: {json.dumps(branch)} }})));
   console.log(JSON.stringify({{
-    requests, branches: rows.map((r) => r.branchList.map((b) => [b.name, b.turns])), rows: rows.map((r) => [r.key, r.name, r.turns]).sort(),
+    requests, folders: [...repoKeysByFolder(cwds.map((cwd) => ({{ cwd, git_branch: {json.dumps(branch)} }})))].sort(),
+    branches: rows.map((r) => r.branchList.map((b) => [b.name, b.turns])), rows: rows.map((r) => [r.key, r.name, r.turns]).sort(),
   }}));
 }})();
 """
@@ -358,6 +360,17 @@ globalThis.fetch = async (url, options) => {{
             "/far/app": None, "/far/app/src": None, "/far/app/src/deep": None,
         })["rows"]
         self.assertEqual(rows, [["/far/app", "app", 3], ["/repo", "repo", 3]])
+
+    def test_which_folders_lead_to_a_repository(self):
+        # /app was only used below its root; /gone cannot be checked here.
+        answers = {"/app/src": ["/app", "host/me/app"], "/clone": ["/clone", "host/me/app"],
+                   "/notes": [None, None], "/gone": None}
+        self.assertEqual(self._rows(answers)["folders"], [
+            ["/app", "/app"], ["/clone", "/clone"], ["/gone", "/gone"]])
+        self.assertEqual(self._rows(answers, by_name=True)["folders"][:2],
+                         [["/app", "host/me/app"], ["/clone", "host/me/app"]])
+        # Without a branch, nothing says that /gone was a repository.
+        self.assertNotIn(["/gone", "/gone"], self._rows(answers, branch="")["folders"])
 
     def test_branch_named_like_a_javascript_method(self):
         for branch in ("constructor", "toString", "__proto__"):
