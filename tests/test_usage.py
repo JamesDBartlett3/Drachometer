@@ -66,9 +66,13 @@ class TranscriptTestCase(test_mesh.MeshTestBase):
             "session_id": session, "transcript_path": str(self.project / f"{session}.jsonl")},
             self.me, **kwargs)
         if ago is not None:  # as if it had happened then
+            turn_id = self.conn.execute(
+                "SELECT turn_id FROM turns WHERE session_id = ? AND instr(turn_id, '#') = 0"
+                " ORDER BY recorded_at DESC, id DESC LIMIT 1", (session,)).fetchone()[0]
             self.conn.execute(
-                "UPDATE turns SET recorded_at = ? WHERE session_id = ?",
-                (self._time(ago).replace("Z", "+00:00"), session))
+                "UPDATE turns SET recorded_at = ? WHERE session_id = ?"
+                " AND (turn_id = ? OR substr(turn_id, 1, length(?) + 1) = ? || '#')",
+                (self._time(ago).replace("Z", "+00:00"), session, turn_id, turn_id, turn_id))
             self.conn.commit()
 
     def _catch_up(self, checked=None):
@@ -155,6 +159,21 @@ class StopUsageTest(TranscriptTestCase):
         self.assertEqual(len(set(self._turns("recorded_at"))), 1)
         self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (1, 15))
 
+    def test_stop_with_ago_only_moves_the_latest_turn_and_its_models(self):
+        self._write(self._prompt(90), self._reply("m1", 5, 80),
+                    self._reply("m2", 9, 70, SONNET),
+                    self._reply("m3", 1, 65, stop="end_turn"))
+        self._stop(ago=60)
+        first = dict(self._turns("turn_id, recorded_at"))
+        self._write(self._prompt(50), self._reply("m4", 7, 40),
+                    self._reply("m5", 11, 30, SONNET),
+                    self._reply("m6", 1, 25, stop="end_turn"))
+        self._stop(ago=20)
+        times = dict(self._turns("turn_id, recorded_at"))
+        self.assertEqual({key: times[key] for key in first}, first)
+        self.assertEqual(times["turn-2"], self._time(20).replace("Z", "+00:00"))
+        self.assertEqual(times[f"turn-2#{SONNET}"], times["turn-2"])
+
     def test_an_unreadable_transcript_still_records_the_turn(self):
         self._stop(session="gone")
         self.assertEqual(self._turns("session_id, output_tokens"), [("gone", 0)])
@@ -227,6 +246,27 @@ class CatchUpTest(TranscriptTestCase):
         self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (2, 21))
         self.assertEqual(len(seen), 2)
         self.assertEqual(self._catch_up(), 0)
+
+    def test_calls_are_matched_by_normalized_turn_timestamps(self):
+        cases = (
+            ("2026-01-01T11:00:00+02:00", "2026-01-01T10:00:00+00:00",
+             "2026-01-01T08:30:00+00:00", "2026-01-01T09:30:00+00:00"),
+            ("invalid", "2026-01-01T10:00:00+00:00",
+             "1970-01-01T00:00:00+00:00", "2026-01-01T09:30:00+00:00"),
+        )
+        for first, second, call1, call2 in cases:
+            with self.subTest(first=first):
+                self.conn.execute("DELETE FROM turns")
+                self.conn.executemany(
+                    "INSERT INTO turns (session_id, turn_id, recorded_at, machine_id)"
+                    " VALUES ('s', ?, ?, ?)",
+                    [("turn-1", first, self.me), ("turn-2", second, self.me)])
+                calls = [common.ApiCall("m1", call1, OPUS, (1, 5, 0, 0), None, False),
+                         common.ApiCall("m2", call2, OPUS, (1, 7, 0, 0), None, False)]
+                common.update_session_usage(self.conn, self.me, "s", calls)
+                self.assertEqual(self.conn.execute(
+                    "SELECT turn_id, output_tokens FROM turns ORDER BY turn_id").fetchall(),
+                    [("turn-1", 5), ("turn-2", 7)])
 
     def test_only_changed_transcripts_are_read(self):
         self._old_turn(1, 500)

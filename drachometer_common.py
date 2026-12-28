@@ -860,6 +860,7 @@ def update_session_usage(conn: sqlite3.Connection, machine_id: str, session_id: 
         except (TypeError, ValueError, OverflowError):
             return 0.0
 
+    turns.sort(key=lambda row: timestamp(row[2]))
     times = [timestamp(row[2]) for row in turns]
     by_turn: dict[int, list[ApiCall]] = {}
     for call in calls:

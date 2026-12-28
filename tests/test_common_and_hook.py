@@ -346,7 +346,7 @@ class SettingsBackupTest(unittest.TestCase):
         me = subprocess.run(["whoami"], capture_output=True, text=True, check=True).stdout.strip()
         # Everyone is an entry that no new file has without explicit inheritance.
         subprocess.run(["icacls", str(self.settings), "/inheritance:r", "/grant:r", f"{me}:F",
-                        "/grant:r", "Everyone:(R)"], capture_output=True, check=True)
+                        "/grant:r", "*S-1-1-0:(R)"], capture_output=True, check=True)
         chosen = access(self.settings)
         self.assertNotEqual(chosen, default)
         common.write_json_atomic(self.settings, {"a": 1})
