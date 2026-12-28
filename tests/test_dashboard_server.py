@@ -25,6 +25,14 @@ server = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(server)
 
 
+class PortTest(unittest.TestCase):
+    def test_a_second_server_does_not_get_the_port(self):
+        first = server.DashboardServer(("127.0.0.1", 0), server.Handler)
+        self.addCleanup(first.server_close)
+        with self.assertRaises(OSError):
+            server.DashboardServer(first.server_address, server.Handler).server_close()
+
+
 @unittest.skipIf(shutil.which("git") is None, "git not available")
 class ResolveRepoRootTest(unittest.TestCase):
     def setUp(self):
@@ -175,6 +183,18 @@ class RepoFullNameFromUrlTest(unittest.TestCase):
             with self.subTest(url=url):
                 self.assertIsNone(server._repo_full_name_from_url(url))
 
+    def test_only_unusual_ports_are_part_of_the_name(self):
+        for url, expected in (
+            ("ssh://git@git.example:2222/org/app.git", "git.example:2222/org/app"),
+            ("ssh://git@git.example:2223/org/app.git", "git.example:2223/org/app"),
+            ("ssh://git@git.example:22/org/app.git", "git.example/org/app"),
+            ("https://git.example:443/org/app", "git.example/org/app"),
+            ("https://git.example:8443/org/app", "git.example:8443/org/app"),
+            ("https://git.example:99999/org/app", None),
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(server._repo_full_name_from_url(url), expected)
+
 
 @unittest.skipIf(shutil.which("git") is None, "git not available")
 class ResolveRepoNameTest(unittest.TestCase):
@@ -268,6 +288,13 @@ class PreferencesTest(unittest.TestCase):
         result = self._write({"token_usage_retention_days": "-5"})
         self.assertFalse(result["ok"])
         self.assertNotIn("token_usage_retention_days", self._stored())
+
+    def test_retention_longer_than_dates_go_back_is_rejected(self):
+        self.assertTrue(self._write({"token_usage_retention_days": "36500"})["ok"])
+        result = self._write({"token_usage_retention_days": "99999999"})
+        self.assertFalse(result["ok"])
+        self.assertIn("36500", result["error"])
+        self.assertEqual(self._stored()["token_usage_retention_days"], 36500)
 
     def test_unusable_settings_file_is_reported_and_left_alone(self):
         for content in ('{"hooks": {},}', "[1, 2]", '"text"', "\u00e9".encode("latin-1")):

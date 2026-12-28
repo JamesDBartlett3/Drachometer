@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Tests for how API calls in transcripts become the usage of turns."""
+
+import json
+import os
+import sys
+import threading
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_mesh  # noqa: E402
+from test_machines import new_db, total  # noqa: E402
+from test_mesh import common, hook, mesh  # noqa: E402
+
+OPUS, SONNET = "claude-opus-5-6", "claude-sonnet-5-6"
+
+
+class TranscriptTestCase(test_mesh.MeshTestBase):
+    def setUp(self):
+        super().setUp()
+        self.project = self.tmp / "projects" / "repo"
+        self.project.mkdir(parents=True)
+        for module, name, value in (
+                (common, "PROJECTS_DIR", self.tmp / "projects"),
+                (common, "FINAL_MESSAGE_WAIT", 0),
+                (hook, "TURN_STATE_PATH", self.tmp / "turn-state.json"),
+                (hook, "LOG_PATH", self.tmp / "hook.log")):
+            self.addCleanup(setattr, module, name, getattr(module, name))
+            setattr(module, name, value)
+        self.conn = mesh.connect(new_db(self.tmp / "usage.db"))
+        self.addCleanup(self.conn.close)
+        self.me = common.prepare_database(self.conn)["machine_id"]
+        self.clock = datetime.now(timezone.utc)
+
+    def _time(self, ago: float = 0) -> str:
+        return (self.clock - timedelta(seconds=ago)).isoformat(timespec="milliseconds") \
+            .replace("+00:00", "Z")
+
+    def _write(self, *entries, session="s", subagent=None, mode="a"):
+        path = self.project / f"{session}.jsonl"
+        if subagent:
+            path = self.project / session / "subagents" / f"agent-{subagent}.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open(mode, encoding="utf-8") as fh:
+            fh.writelines(json.dumps(entry) + "\n" for entry in entries)
+        return path
+
+    def _prompt(self, ago=0.0):
+        return {"type": "user", "timestamp": self._time(ago), "message": {"content": "hi"}}
+
+    def _result(self, ago=0.0):
+        return {"type": "user", "timestamp": self._time(ago),
+                "message": {"content": [{"type": "tool_result", "content": '"type":"user"'}]}}
+
+    def _reply(self, message_id, output, ago=0.0, model=OPUS, stop="tool_use"):
+        return {"type": "assistant", "timestamp": self._time(ago), "message": {
+            "id": message_id, "model": model, "stop_reason": stop,
+            "usage": {"input_tokens": 1, "output_tokens": output,
+                      "cache_read_input_tokens": 100, "cache_creation_input_tokens": 10}}}
+
+    def _stop(self, session="s", ago=None, **kwargs):
+        hook.handle_stop(self.conn, {
+            "session_id": session, "transcript_path": str(self.project / f"{session}.jsonl")},
+            self.me, **kwargs)
+        if ago is not None:  # as if it had happened then
+            # ">=": the Windows clock of Python 3.12 and older stands still for 16 ms.
+            self.conn.execute(
+                "UPDATE turns SET recorded_at = ? WHERE session_id = ? AND recorded_at >= ?",
+                (self._time(ago).replace("Z", "+00:00"), session, self.clock.isoformat()))
+            self.conn.commit()
+
+    def _catch_up(self, checked=None):
+        return common.catch_up_with_transcripts(
+            self.conn, self.me, {} if checked is None else checked)
+
+    def _turns(self, columns="turn_id, output_tokens"):
+        return self.conn.execute(f"SELECT {columns} FROM turns ORDER BY recorded_at, id").fetchall()
+
+
+class StopUsageTest(TranscriptTestCase):
+    def test_every_call_of_a_turn_counts_once(self):
+        # A tool result is a user line too; it must not start the count over.
+        self._write(self._prompt(9), self._reply("m1", 5, 8), self._reply("m1", 5, 8),
+                    self._result(7), self._reply("m2", 7, 6), self._result(5),
+                    self._reply("m3", 11, 4, stop="end_turn"))
+        self._stop()
+        self.assertEqual(
+            self._turns("turn_id, input_tokens, output_tokens, cache_read_tokens,"
+                        " cache_creation_tokens, stop_reason"),
+            [("turn-3", 3, 23, 300, 30, "end_turn")])
+        self.assertEqual(total(self.conn, "turns, output_tokens"), (1, 23))
+
+    def test_waits_for_the_final_message(self):
+        common.FINAL_MESSAGE_WAIT = 5
+        self._write(self._prompt(9), self._reply("m1", 5, 8), self._result(7))
+        final = self._reply("m2", 7, 1, stop="end_turn")
+        timer = threading.Timer(0.2, self._write, [final])
+        timer.start()
+        started = time.monotonic()
+        self._stop()
+        timer.join()
+        self.assertEqual(self._turns(), [("turn-2", 12)])
+        self.assertLess(time.monotonic() - started, 4)
+
+    def test_a_message_that_came_too_late_goes_to_its_own_turn(self):
+        self._write(self._prompt(90), self._reply("m1", 5, 80), self._result(70))
+        self._stop(ago=60)
+        self._write(self._reply("m2", 7, 61, stop="end_turn"), self._prompt(50),
+                    self._reply("m3", 100, 40, stop="end_turn"))
+        self._stop(replicate=True)
+        self.assertEqual(self._turns(), [("turn-2", 12), ("turn-3", 100)])
+        self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (2, 112))
+        # Both turns are sent, but only the new one says how fast events spread.
+        events = self.conn.execute(
+            "SELECT event_id, created_at FROM oplog ORDER BY lamport DESC").fetchall()
+        self.assertEqual(len(events), 2)
+        later = (self.clock + timedelta(seconds=9)).isoformat()
+        repaired = [("again", events[1][1]), ("new", events[0][1])]
+        self.assertEqual(mesh._newly_recorded(repaired), [("new", events[0][1])])
+        self.assertEqual(len(mesh._newly_recorded([("next", later), *repaired])), 2)
+
+    def test_subagents_count_and_other_models_are_kept_apart(self):
+        self._write(self._prompt(9), self._reply("m1", 5, 8), self._result(3),
+                    self._reply("m2", 7, 2, stop="end_turn"))
+        self._write(self._prompt(8), self._reply("a1", 1000, 7, SONNET),
+                    self._reply("a2", 30, 6, stop="end_turn"), subagent="x")
+        self._stop(replicate=True)
+        self.assertEqual(
+            self._turns("turn_id, output_tokens, session_start,"
+                        " (SELECT model_key FROM models m WHERE m.id = model_id)"),
+            [("turn-2", 42, 1, OPUS), (f"turn-2#{SONNET}", 1000, 0, SONNET)])
+        self.assertEqual(
+            self.conn.execute("SELECT model_key, turns, session_starts, output_tokens "
+                              "FROM usage_hourly ORDER BY 1").fetchall(),
+            [(OPUS, 1, 1, 42), (SONNET, 0, 0, 1000)])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM oplog").fetchone(), (2,))
+
+    def test_a_subagent_that_finishes_later_counts_toward_the_next_turn(self):
+        self._write(self._prompt(90), self._reply("m1", 5, 80, stop="end_turn"))
+        self._stop(ago=60)
+        self._write(self._reply("a1", 1000, 50, SONNET), subagent="x")
+        self._write(self._prompt(40), self._reply("m2", 7, 30, stop="end_turn"))
+        self._stop()
+        self.assertEqual(self._turns(),
+                         [("turn-1", 5), ("turn-2", 7), (f"turn-2#{SONNET}", 1000)])
+
+    def test_a_repeated_stop_moves_all_rows_of_the_turn(self):
+        self._write(self._prompt(9), self._reply("m1", 5, 8),
+                    self._reply("m2", 9, 7, SONNET), self._reply("m3", 1, 6, stop="end_turn"))
+        self._stop(ago=5)
+        self._stop()
+        self.assertEqual(self._turns(), [("turn-1", 6), (f"turn-1#{SONNET}", 9)])
+        self.assertEqual(len(set(self._turns("recorded_at"))), 1)
+        self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (1, 15))
+
+    def test_an_unreadable_transcript_still_records_the_turn(self):
+        self._stop(session="gone")
+        self.assertEqual(self._turns("session_id, output_tokens"), [("gone", 0)])
+
+    def test_error_messages_are_not_calls(self):
+        self._write(self._prompt(9), self._reply("m1", 5, 8),
+                    self._reply("e1", 0, 7, "<synthetic>", stop="stop_sequence"))
+        transcript = common.read_transcript(self.project / "s.jsonl")
+        self.assertEqual([c.message_id for c in transcript.calls], ["m1"])
+        self.assertTrue(transcript.finished)
+
+
+class ForkedSessionTest(TranscriptTestCase):
+    def setUp(self):
+        super().setUp()
+        history = [self._prompt(900), self._reply("m1", 5, 800, stop="end_turn")]
+        self._write(*history)
+        self._stop(ago=700)
+        self._write(*history, self._prompt(600), self._reply("f1", 7, 500, stop="end_turn"),
+                    session="fork")
+        self._stop(session="fork", ago=400)
+
+    def test_copied_history_is_not_counted_again(self):
+        expected = [("s", 5), ("fork", 7)]
+        self.assertEqual(self._turns("session_id, output_tokens"), expected)
+        self._catch_up()
+        self.assertEqual(self._turns("session_id, output_tokens"), expected)
+
+    def test_a_first_turn_with_two_models_is_still_the_first(self):
+        self._write(self._prompt(900), self._reply("m1", 5, 800, stop="end_turn"),
+                    self._prompt(600), self._reply("g1", 7, 500, SONNET),
+                    self._reply("g2", 8, 490, stop="end_turn"), session="fork2")
+        self._stop(session="fork2", ago=400)
+        self._write(self._prompt(300), self._reply("g3", 9, 200, stop="end_turn"), session="fork2")
+        self._stop(session="fork2")
+        self.assertEqual(self.conn.execute("SELECT SUM(output_tokens) FROM turns "
+                                           "WHERE session_id = 'fork2'").fetchone(), (24,))
+
+    def test_the_original_keeps_its_calls(self):
+        self._write(self._prompt(300), self._reply("m2", 9, 200, stop="end_turn"))
+        self._stop()
+        self._write(self._prompt(300), self._reply("f2", 20, 100, stop="end_turn"), session="fork")
+        self._stop(session="fork")
+        self._catch_up()
+        self.assertEqual(
+            self.conn.execute("SELECT session_id, SUM(output_tokens) FROM turns "
+                              "GROUP BY 1 ORDER BY 1").fetchall(), [("fork", 27), ("s", 14)])
+
+
+class CatchUpTest(TranscriptTestCase):
+    def _old_turn(self, number, ago, tokens=0, session="s", machine=None):
+        self.conn.execute(
+            "INSERT INTO turns (session_id, turn_id, recorded_at, output_tokens, machine_id,"
+            " session_start, tool_counts, cwd) VALUES (?, ?, ?, ?, ?, 0, '{}', '/w')",
+            (session, f"turn-{number}", self._time(ago).replace("Z", "+00:00"), tokens,
+             machine or self.me))
+        common.refresh_hourly_totals(self.conn, self.me)
+        self.conn.commit()
+
+    def test_turns_from_older_releases_are_repaired_once(self):
+        self._old_turn(2, 700, tokens=7)  # only its last call
+        self._old_turn(3, 500)            # its only call came too late
+        self._write(self._prompt(900), self._reply("m1", 5, 850), self._result(820),
+                    self._reply("m2", 7, 800, stop="end_turn"), self._prompt(600),
+                    self._reply("m3", 9, 501, stop="end_turn"))
+        seen = []
+        self.assertEqual(common.catch_up_with_transcripts(
+            self.conn, self.me, {}, lambda conn, ids: seen.extend(ids)), 2)
+        self.assertEqual(self._turns(), [("turn-2", 12), ("turn-3", 9)])
+        self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (2, 21))
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(self._catch_up(), 0)
+
+    def test_only_changed_transcripts_are_read(self):
+        self._old_turn(1, 500)
+        path = self._write(self._prompt(900), self._reply("m1", 5, 800, stop="end_turn"))
+        checked = {}
+        self.assertEqual(self._catch_up(checked), 1)
+        self.addCleanup(setattr, common, "read_transcript", common.read_transcript)
+        common.read_transcript = lambda *args: self.fail("read again")
+        self._catch_up(checked)
+        long_ago = time.time() - 10 * common.INTERRUPTED_AFTER
+        os.utime(path, (long_ago, long_ago))
+        self._catch_up()  # a restarted server goes by the time of the last pass
+
+    def test_an_interrupted_turn_is_recorded_once_nothing_follows(self):
+        self._old_turn(1, 9000, tokens=5)
+        self._write(self._prompt(9900), self._reply("m1", 5, 9800, stop="end_turn"),
+                    self._prompt(8000), self._reply("m2", 70, 7000))
+        self.conn.execute(
+            "INSERT INTO tool_calls (session_id, turn_id, recorded_at, tool_name)"
+            " VALUES ('s', 'turn-2', ?, 'Bash')", (self._time(6990).replace("Z", "+00:00"),))
+        self.conn.commit()
+        self.assertEqual(self._catch_up(), 2)  # completes turn-1 as well
+        self.assertEqual(self._catch_up(), 0)
+        self.assertEqual(self._turns("turn_id, output_tokens, tool_counts, stop_reason, cwd")[1:],
+                         [("interrupted-m2", 70, '{"Bash":1}', "interrupted", "/w")])
+        self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (2, 75))
+        # The session can still be resumed; that is a new turn.
+        self._write(self._prompt(20), self._reply("m3", 1, 10, stop="end_turn"))
+        self._stop()
+        self._catch_up()
+        self.assertEqual([t[1] for t in self._turns()], [5, 70, 1])
+
+    def test_a_running_turn_is_left_alone(self):
+        self._old_turn(1, 900, tokens=5)
+        self._write(self._prompt(990), self._reply("m1", 5, 980, stop="end_turn"),
+                    self._prompt(800), self._reply("m2", 70, 700))
+        self._catch_up()
+        self.assertEqual(self._turns(), [("turn-1", 5)])
+
+    def test_usage_never_shrinks(self):
+        self._old_turn(1, 500, tokens=1000)
+        self._write(self._prompt(900), self._reply("m1", 5, 800, stop="end_turn"))
+        self.assertEqual(self._catch_up(), 0)
+        self.assertEqual(self._turns(), [("turn-1", 1000)])
+
+    def test_purged_usage_does_not_come_back(self):
+        day = 24 * 3600
+        self._write(self._prompt(40 * day + 9), self._reply("m1", 5, 40 * day + 1, stop="end_turn"),
+                    self._prompt(100), self._reply("m2", 7, 90, stop="end_turn"))
+        self._old_turn(1, 40 * day)
+        self._old_turn(2, 80)
+        self.assertEqual(self._catch_up(), 2)
+        hook.purge_old_records(self.conn, 30)
+        self.assertEqual(self._catch_up(), 0)
+        self.assertEqual(self._turns(), [("turn-2", 7)])
+        self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (2, 12))
+
+    def test_other_sessions_and_machines_are_not_touched(self):
+        self._old_turn(1, 500, session="theirs", machine="other")
+        for session in ("theirs", "never-recorded"):
+            self._write(self._prompt(900), self._reply("m1", 5, 800), session=session)
+        self.assertEqual(self._catch_up(), 0)
+        self.assertEqual(self._turns(), [("turn-1", 0)])
+
+    def test_every_machine_ends_up_with_the_repaired_turn(self):
+        self._old_turn(1, 500, tokens=7)
+        self._write(self._prompt(900), self._reply("m1", 5, 800), self._result(790),
+                    self._reply("m2", 7, 780, stop="end_turn"))
+        mesh.backfill(self.conn, self.me)
+        common.catch_up_with_transcripts(
+            self.conn, self.me, {}, lambda conn, ids: mesh.emit_turns(conn, ids, late=True))
+        events = [json.loads(p) for (p,) in self.conn.execute(
+            "SELECT payload FROM oplog ORDER BY lamport")]
+        self.assertEqual([e["output_tokens"] for e in events], [7, 12])
+        for name, order in (("a", events), ("b", events[::-1])):
+            with mesh._db(new_db(self.tmp / f"{name}.db")) as peer:
+                for event in order:
+                    mesh._project_turn(peer, event)
+                self.assertEqual(peer.execute("SELECT output_tokens FROM turns").fetchall(), [(12,)])
+
+
+if __name__ == "__main__":
+    unittest.main()

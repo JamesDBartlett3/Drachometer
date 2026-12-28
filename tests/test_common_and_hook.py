@@ -11,11 +11,13 @@ import json
 import os
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -138,61 +140,25 @@ class TranscriptParsingTest(unittest.TestCase):
         p.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return str(p)
 
-    def test_sums_unique_messages_and_counts_turns(self):
+    def test_calls_are_unique_and_user_lines_counted(self):
+        usage = {"input_tokens": 100, "output_tokens": 10,
+                 "cache_read_input_tokens": 5, "cache_creation_input_tokens": 1}
         path = self._transcript([
             line({"type": "user", "message": {"role": "user", "content": "hi"}}),
-            assistant_line("msg-1", "claude-opus-5-5",
-                           {"input_tokens": 100, "output_tokens": 10,
-                            "cache_read_input_tokens": 5, "cache_creation_input_tokens": 1}),
+            assistant_line("msg-1", "claude-opus-5-5", usage),
             # Streaming duplicate of the same message: only the last snapshot counts.
-            assistant_line("msg-1", "claude-opus-5-5",
-                           {"input_tokens": 100, "output_tokens": 25,
-                            "cache_read_input_tokens": 5, "cache_creation_input_tokens": 1}),
-            # A distinct API call within the same turn is summed.
-            assistant_line("msg-2", "claude-opus-5-5",
-                           {"input_tokens": 50, "output_tokens": 5,
-                            "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}),
-            line({"type": "user", "message": {"role": "user", "content": "again"}}),
-            assistant_line("msg-3", "claude-sonnet-5",
-                           {"input_tokens": 7, "output_tokens": 3,
-                            "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}),
+            assistant_line("msg-1", "claude-opus-5-5", {**usage, "output_tokens": 25}),
+            # A tool result that quotes a user line is one line, not two.
+            line({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "content": 'noise with "type": "user" inside'}]}}),
+            assistant_line("msg-2", "claude-sonnet-5", {"input_tokens": 7}),
+            '{"type": "assistant", "message": {"usage"',
         ])
-        info = hook.get_transcript_info(path)
-        self.assertEqual(info["turn_count"], 2)
-        self.assertEqual(info["model"], "claude-sonnet-5")
-        # Current turn only (after the last user message).
-        self.assertEqual(info["usage"]["input_tokens"], 7)
-        self.assertEqual(info["usage"]["output_tokens"], 3)
-
-    def test_user_string_inside_tool_output_is_not_a_turn_boundary(self):
-        tricky = line({
-            "type": "assistant",
-            "message": {"id": "msg-1", "model": "claude-opus-5-5",
-                        "stop_reason": "tool_use",
-                        "usage": {"input_tokens": 9, "output_tokens": 9,
-                                  "cache_read_input_tokens": 0,
-                                  "cache_creation_input_tokens": 0}},
-        })
-        # A tool result whose content embeds the literal user-type JSON would
-        # fool a substring matcher; JSON parsing must not count it.
-        fake_user_in_output = line({
-            "type": "user",
-            "message": {"role": "user", "content": [
-                {"type": "tool_result", "content": 'noise with \\"type\\": \\"user\\" inside'}],
-                        },
-        })
-        path = self._transcript([
-            line({"type": "user", "message": {"role": "user", "content": "hi"}}),
-            tricky,
-            fake_user_in_output,
-        ])
-        info = hook.get_transcript_info(path)
-        self.assertEqual(info["turn_count"], 2)  # the two real user lines
-
-    def test_missing_transcript_returns_empty_info(self):
-        info = hook.get_transcript_info(str(self.tmp / "nope.jsonl"))
-        self.assertEqual(info["turn_count"], 0)
-        self.assertIsNone(info["model"])
+        transcript = common.read_transcript(Path(path))
+        self.assertEqual(transcript.user_lines, 2)
+        self.assertEqual([(c.message_id, c.model, c.tokens) for c in transcript.calls],
+                         [("msg-1", "claude-opus-5-5", (100, 25, 5, 1)),
+                          ("msg-2", "claude-sonnet-5", (7, 0, 0, 0))])
 
     def test_derive_turn_id_prefers_explicit_then_count(self):
         self.assertEqual(hook.derive_turn_id({"turn_id": "turn-7"}), "turn-7")
@@ -226,7 +192,7 @@ class ParseRetentionDaysTest(unittest.TestCase):
 class PurgeOldRecordsTest(unittest.TestCase):
     def _seeded_conn(self):
         conn = sqlite3.connect(":memory:")
-        conn.executescript(common.BASE_SCHEMA_DDL)
+        common.ensure_base_schema(conn)
         now = datetime.now(timezone.utc)
         old = (now - timedelta(days=40)).isoformat()
         recent = (now - timedelta(days=1)).isoformat()
@@ -272,8 +238,6 @@ class PurgeOldRecordsTest(unittest.TestCase):
         # re-projected) deleted turns/tool_calls -- purged history resurrected.
         conn = self._seeded_conn()
         try:
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS mesh_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             now = datetime.now(timezone.utc)
             old = (now - timedelta(days=40)).isoformat()
             recent = (now - timedelta(days=1)).isoformat()
@@ -297,13 +261,50 @@ class PurgeOldRecordsTest(unittest.TestCase):
             conn.close()
 
     def test_purge_without_mesh_tables_still_purges_base_tables(self):
-        # A pre-mesh database has no oplog/mesh_meta; purging must not fail.
+        # Databases that never joined a mesh have no compaction list.
         conn = self._seeded_conn()
+        conn.execute("DROP TABLE oplog")
         try:
             hook.purge_old_records(conn, 30)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 1)
         finally:
             conn.close()
+
+
+    def test_window_longer_than_the_calendar_deletes_nothing(self):
+        conn = self._seeded_conn()
+        try:
+            hook.purge_old_records(conn, 99_999_999)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 2)
+        finally:
+            conn.close()
+
+    def test_which_setting_decides_the_window(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        settings = Path(tmp.name) / "settings.json"
+        self.addCleanup(setattr, hook, "SETTINGS_PATH", hook.SETTINGS_PATH)
+        hook.SETTINGS_PATH = settings
+        # PowerShell 5 saves UTF-8 with a byte order mark.
+        settings.write_text('{"token_usage_retention_days": 30}', encoding="utf-8-sig")
+        for env, expected in ((None, 30), ("", 30), ("soon", 30), ("7", 7), ("0", None)):
+            with self.subTest(env=env), mock.patch.dict(os.environ):
+                os.environ.pop("TOKEN_USAGE_RETENTION_DAYS", None)
+                if env is not None:
+                    os.environ["TOKEN_USAGE_RETENTION_DAYS"] = env
+                self.assertEqual(hook.get_retention_days(), expected)
+
+
+class PricingFileTest(unittest.TestCase):
+    def test_unusable_file_keeps_the_built_in_prices(self):
+        before = json.dumps(common.MODEL_TIER_PRICING)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pricing.json"
+            for text in ("[]", "null", "3", '"text"', "{", '{"tiers": []}', '{"tiers": {"opus": 1}}'):
+                with self.subTest(text=text):
+                    path.write_text(text, encoding="utf-8")
+                    common.load_pricing_overrides(path)
+                    self.assertEqual(json.dumps(common.MODEL_TIER_PRICING), before)
 
 
 class SettingsBackupTest(unittest.TestCase):
@@ -332,11 +333,46 @@ class SettingsBackupTest(unittest.TestCase):
         self.backup.chmod(0o644)
         common.write_json_atomic(self.settings, {})
         self.assertEqual(stat.S_IMODE(self.backup.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.settings.stat().st_mode), 0o600)
+
+    @unittest.skipUnless(os.name == "nt", "Windows access-control lists")
+    def test_access_control_list_is_kept(self):
+        def access(path: Path) -> str:
+            shown = subprocess.run(["icacls", str(path)], capture_output=True, text=True, check=True)
+            return " ".join(shown.stdout.replace(str(path), "").split("\n\n")[0].split())
+
+        self.settings.write_text("{}", encoding="utf-8")
+        default = access(self.settings)
+        me = subprocess.run(["whoami"], capture_output=True, text=True, check=True).stdout.strip()
+        # S-1-5-7 (anonymous logon) is an entry that no new file has by itself.
+        subprocess.run(["icacls", str(self.settings), "/inheritance:r", "/grant:r", f"{me}:F",
+                        "/grant", "*S-1-5-7:R"], capture_output=True, check=True)
+        chosen = access(self.settings)
+        self.assertNotEqual(chosen, default)
+        common.write_json_atomic(self.settings, {"a": 1})
+        self.assertEqual(access(self.settings), chosen)
+        self.assertEqual(access(self.backup), chosen)
+
+    def test_symlink_is_followed_not_replaced(self):
+        # Dotfile managers keep the real file elsewhere.
+        dotfiles = Path(self._tmp.name) / "dotfiles"
+        dotfiles.mkdir()
+        real = dotfiles / "claude-settings.json"
+        real.write_text('{"a": 1}', encoding="utf-8")
+        try:
+            self.settings.symlink_to(real)
+        except OSError as exc:
+            self.skipTest(f"cannot create symlinks: {exc}")
+        common.write_json_atomic(self.settings, {"a": 2})
+        self.assertTrue(self.settings.is_symlink())
+        self.assertEqual(json.loads(real.read_text(encoding="utf-8")), {"a": 2})
+        self.assertEqual(json.loads(self.backup.read_text(encoding="utf-8")), {"a": 1})
+        self.assertEqual([p.name for p in dotfiles.iterdir()], [real.name])
 
 
 class IncrementalTurnCountTest(unittest.TestCase):
     """_count_user_messages must keep O(delta) cost per PostToolUse and stay
-    count-consistent with get_transcript_info across appends."""
+    count-consistent with read_transcript across appends."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -369,7 +405,7 @@ class IncrementalTurnCountTest(unittest.TestCase):
         self.assertEqual(hook._count_user_messages(str(p)), 2)
 
         # A full parse (the Stop path) must agree with the incremental count.
-        self.assertEqual(hook.get_transcript_info(str(p))["turn_count"], 2)
+        self.assertEqual(common.read_transcript(p).user_lines, 2)
 
     def test_trailing_partial_line_is_not_counted_and_not_skipped(self):
         p = self._write(self._user_line("a") + "\n")
@@ -388,6 +424,17 @@ class IncrementalTurnCountTest(unittest.TestCase):
         self.assertEqual(hook._count_user_messages(str(p)), 2)
         p.write_text(self._user_line("c") + "\n", encoding="utf-8")
         self.assertEqual(hook._count_user_messages(str(p)), 1)
+
+    def test_another_transcript_at_the_same_path_is_read_in_full(self):
+        for filler in ("", "x" * 2000):  # as long as the first one, and longer
+            with self.subTest(longer=bool(filler)):
+                p = self._write(self._user_line("a") + "\n" + self._user_line("b") + "\n")
+                self.assertEqual(hook._count_user_messages(str(p)), 2)
+                size = p.stat().st_size
+                text = self._user_line("other") + "\n"
+                p = self._write(text + " " * (size - len(text) - 1) + filler + "\n")
+                self.assertGreaterEqual(p.stat().st_size, size)
+                self.assertEqual(hook._count_user_messages(str(p)), 1)
 
     def test_derive_turn_id_uses_the_incremental_count(self):
         p = self._write(self._user_line("a") + "\n" + self._user_line("b") + "\n")

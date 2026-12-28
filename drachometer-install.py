@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from contextlib import closing
 from pathlib import Path
 
 # Shared pricing/model-inference/schema helpers (next to this script in the
@@ -182,13 +183,16 @@ def terminate_pid(pid: int) -> bool:
         return False
 
 
-def wait_port_closed(host: str, port: int, timeout: float) -> bool:
+def wait_server_stopped(pid: int | None, timeout: float) -> bool:
+    """Wait until nothing listens on the dashboard port. Gives up early when a
+    server other than ``pid`` answers there."""
     deadline = time.time() + timeout
-    while time.time() < deadline:
-        if not is_port_open(host, port, 0.3):
-            return True
+    while is_port_open("127.0.0.1", DASHBOARD_PORT, 0.3):
+        answering = (query_running_health() or {}).get("pid")
+        if time.time() > deadline or (pid and answering and answering != pid):
+            return False
         time.sleep(0.3)
-    return not is_port_open(host, port, 0.3)
+    return True
 
 
 def stop_running_instance(force: bool) -> bool:
@@ -201,22 +205,27 @@ def stop_running_instance(force: bool) -> bool:
     if not is_port_open("127.0.0.1", DASHBOARD_PORT):
         return True
 
-    health = query_running_health()
-    pid_info = read_pid_file()
-    version = (health or {}).get("version") or (pid_info or {}).get("version") or "unknown"
-    pid = (health or {}).get("pid") or (pid_info or {}).get("pid")
-    print(f"  Detected a running Drachometer instance (version {version}"
-          f"{f', pid {pid}' if pid else ''}) on port {DASHBOARD_PORT}.")
+    # Up to v0.0.5, several servers could share the port on Windows. Only one of
+    # them answers at a time, so stop them one after the other.
+    tried = set()
+    while True:
+        health = query_running_health()
+        pid_info = read_pid_file()
+        version = (health or {}).get("version") or (pid_info or {}).get("version") or "unknown"
+        pid = (health or {}).get("pid") or (pid_info or {}).get("pid")
+        if pid in tried:
+            break
+        tried.add(pid)
+        print(f"  Detected a running Drachometer instance (version {version}"
+              f"{f', pid {pid}' if pid else ''}) on port {DASHBOARD_PORT}.")
 
-    # 1) Graceful shutdown (supported by current and newer servers).
-    if request_server_shutdown():
-        if wait_port_closed("127.0.0.1", DASHBOARD_PORT, 6.0):
+        # 1) Graceful shutdown (supported by current and newer servers).
+        if request_server_shutdown() and wait_server_stopped(pid, 6.0):
             print("  Stopped the running instance gracefully.")
             return True
 
-    # 2) Terminate by PID (works for older servers that write a pid file).
-    if pid and terminate_pid(int(pid)):
-        if wait_port_closed("127.0.0.1", DASHBOARD_PORT, 6.0):
+        # 2) Terminate by PID (works for older servers that write a pid file).
+        if pid and terminate_pid(int(pid)) and wait_server_stopped(pid, 6.0):
             print(f"  Stopped the running instance (pid {pid}).")
             return True
 
@@ -249,7 +258,7 @@ def migrate_settings_for_server_changes() -> bool:
     if not SETTINGS_PATH.exists():
         return False
     try:
-        settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError, ValueError):
         return False
     hooks = settings.get("hooks")
@@ -296,7 +305,7 @@ def apply_sql_migrations() -> None:
     if not migrations_dir.is_dir():
         return
 
-    with sqlite3.connect(DB_PATH) as conn:
+    with closing(sqlite3.connect(DB_PATH)) as conn:
         # A migration .sql assumes the legacy `turns` table already exists. On a
         # fresh/empty database there is nothing to migrate -- init_database()
         # creates the current schema and records migrations as applied -- so
@@ -338,6 +347,7 @@ def apply_sql_migrations() -> None:
                     conn.execute("INSERT INTO schema_migrations (version) VALUES (?)", (version,))
                     conn.commit()
                 except Exception as e:
+                    conn.rollback()  # or the next commit would keep half of it
                     # Don't abort the whole install: init_database() runs next and
                     # brings the schema to the current version via its own idempotent
                     # logic. Leave this migration unrecorded so it retries later,
@@ -491,7 +501,8 @@ def read_settings_or_exit() -> dict:
     if not SETTINGS_PATH.exists():
         return {}
     try:
-        settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        # utf-8-sig: Windows PowerShell 5 saves UTF-8 files with a BOM.
+        settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"ERROR: {SETTINGS_PATH} exists but could not be read as JSON: {exc}")
         print("Fix or remove the file, then re-run the installer.")
@@ -551,6 +562,9 @@ def init_database() -> None:
             for sql_file in sorted(migrations_dir.glob("*.sql")):
                 conn.execute("INSERT OR IGNORE INTO schema_migrations (version) VALUES (?)", (sql_file.name,))
 
+        # Gives existing rows an owner and fills in the hourly totals now
+        # rather than during the first hook run.
+        common.register_local_machine(conn, common.machine_identity())
         conn.commit()
     print(f"  Database ready at {DB_PATH}")
 

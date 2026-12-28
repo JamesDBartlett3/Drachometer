@@ -8,6 +8,7 @@ join, leave, live status) and let the installer detect and gracefully stop a
 prior running instance before it overwrites files.
 """
 
+import contextlib
 import ipaddress
 import json
 import os
@@ -28,6 +29,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DB_PATH = Path.home() / ".claude" / "drachometer.db"
 SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
 PID_PATH = Path.home() / ".claude" / "drachometer-dashboard.pid"
+TRANSCRIPT_CHECK_SECONDS = 300
 
 # Optional mesh replication; absence leaves the loopback dashboard server unchanged.
 sys.path.insert(0, str(SCRIPT_DIR))
@@ -65,6 +67,7 @@ _repo_root_lock = threading.Lock()
 # a repository". The dashboard hides the latter, so mixing them up loses usage.
 UNRESOLVED = object()
 
+RETENTION_DAYS_MAX = 36500  # a century; far larger values overflow the date
 REPO_ROOTS_MAX = 500  # per request; REPO_ROOTS_BATCH in the dashboard matches
 
 
@@ -153,6 +156,9 @@ def _azure_devops_segments(host: str, segments: list[str]) -> list[str]:
     return segments
 
 
+_DEFAULT_GIT_PORTS = {"https": 443, "http": 80, "ssh": 22, "git": 9418}
+
+
 def _repo_full_name_from_url(url: str | None) -> str | None:
     """Extract ``host/owner/name`` from a git remote URL (https, ssh, or the
     scp-like ``git@host:owner/name.git`` form). Returns None for anything that
@@ -168,11 +174,15 @@ def _repo_full_name_from_url(url: str | None) -> str | None:
     elif "://" in url:
         try:
             parsed = urlparse(url)
+            port = parsed.port
         except ValueError:
             return None
         if parsed.scheme == "file":  # a local mirror, not a hosted repo
             return None
         host, path = parsed.hostname or "", parsed.path
+        # Another port on the same host can be another git server.
+        if host and port and port != _DEFAULT_GIT_PORTS.get(parsed.scheme):
+            host = f"{host}:{port}"
     else:
         return None
     host = host.lower()
@@ -353,6 +363,8 @@ class Handler(SimpleHTTPRequestHandler):
                     return {"ok": False, "error": "retention must be a non-negative number of days"}
                 if days < 0:
                     return {"ok": False, "error": "retention must be a non-negative number of days"}
+                if days > RETENTION_DAYS_MAX:
+                    return {"ok": False, "error": f"retention can be at most {RETENTION_DAYS_MAX} days"}
                 if days == 0:
                     # 0 means "keep everything" (a 0-day cutoff would purge all
                     # records), so store it the same as cleared.
@@ -570,9 +582,44 @@ def _remove_pid_file():
         pass
 
 
+def _complete_usage() -> None:
+    """Keep recorded usage complete: read what transcripts gained after the
+    hook ran, and at first start repair turns recorded by older releases."""
+    def replicate(conn, turn_ids):
+        if mesh is not None and mesh.is_enabled():
+            mesh.emit_turns(conn, turn_ids, late=True)
+
+    checked: dict = {}
+    while True:
+        try:
+            if DB_PATH.exists():
+                with contextlib.closing(sqlite3.connect(DB_PATH, timeout=5.0)) as conn:
+                    machine_id = common.prepare_database(conn)["machine_id"]
+                    common.catch_up_with_transcripts(conn, machine_id, checked, replicate)
+        except Exception as exc:  # try again next time
+            print(f"Could not read transcripts: {exc}", file=sys.stderr)
+        time.sleep(TRANSCRIPT_CHECK_SECONDS)
+
+
+class DashboardServer(ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+    # Hooks that run at the same moment each start a server, and only one may
+    # get the port. On Windows this option would let all of them have it.
+    allow_reuse_address = os.name != "nt"
+
+
 def main():
     watcher = threading.Thread(target=_watch_db, daemon=True)
     watcher.start()
+
+    # Bring the database up to date before serving it: after an upgrade this
+    # process can start before the hook has run.
+    if DB_PATH.exists():
+        try:
+            with contextlib.closing(sqlite3.connect(DB_PATH, timeout=5.0)) as conn:
+                common.prepare_database(conn)
+        except (sqlite3.Error, OSError) as exc:
+            print(f"Could not prepare the database: {exc}", file=sys.stderr)
 
     # Start mesh replication if the user has enabled it. The mesh listener binds
     # its own LAN-facing port; this dashboard server stays loopback-only.
@@ -583,14 +630,12 @@ def main():
         except Exception:
             pass
 
-    class ThreadingServer(ThreadingMixIn, HTTPServer):
-        daemon_threads = True
-
     try:
-        server = ThreadingServer(("127.0.0.1", PORT), Handler)
+        server = DashboardServer(("127.0.0.1", PORT), Handler)
     except OSError:
         sys.exit(0)
     _write_pid_file()
+    threading.Thread(target=_complete_usage, daemon=True).start()
     print(f"Serving dashboard at http://localhost:{PORT}/drachometer-dashboard.html")
     try:
         server.serve_forever()
