@@ -324,6 +324,25 @@ class CatchUpTest(TranscriptTestCase):
         self.assertEqual(self._turns(), [("turn-2", 7)])
         self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (2, 12))
 
+    def test_purge_watermark_filters_calls_by_utc_time(self):
+        for watermark in ("2026-01-01T09:", "2026-01-01T09:00:00+00:00"):
+            with self.subTest(watermark=watermark):
+                self.conn.execute("DELETE FROM turns")
+                self.conn.execute(
+                    "INSERT INTO turns (session_id, turn_id, recorded_at, machine_id)"
+                    " VALUES ('s', 'turn-1', '2026-01-01T11:00:00+00:00', ?)", (self.me,))
+                common.set_meta(self.conn, common.PURGED_BEFORE_KEY, watermark)
+                calls = [
+                    common.ApiCall("old", "2026-01-01T10:00:00+02:00", OPUS,
+                                   (0, 100, 0, 0), None, False),
+                    common.ApiCall("boundary", "2026-01-01T11:00:00+02:00", OPUS,
+                                   (0, 5, 0, 0), None, False),
+                    common.ApiCall("new", "2026-01-01T07:30:00-02:00", OPUS,
+                                   (0, 7, 0, 0), None, False),
+                ]
+                common.update_session_usage(self.conn, self.me, "s", calls)
+                self.assertEqual(self._turns(), [("turn-1", 12)])
+
     def test_other_sessions_and_machines_are_not_touched(self):
         self._old_turn(1, 500, session="theirs", machine="other")
         for session in ("theirs", "never-recorded"):

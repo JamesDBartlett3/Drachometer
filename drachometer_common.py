@@ -860,12 +860,15 @@ def update_session_usage(conn: sqlite3.Connection, machine_id: str, session_id: 
         except (TypeError, ValueError, OverflowError):
             return 0.0
 
+    cutoff = timestamp(purged_before + "00+00:00" if purged_before.endswith(":")
+                       else purged_before) if purged_before else None
     turns.sort(key=lambda row: timestamp(row[2]))
     times = [timestamp(row[2]) for row in turns]
     by_turn: dict[int, list[ApiCall]] = {}
     for call in calls:
-        if call.at >= purged_before:  # older ones are in the hourly totals
-            by_turn.setdefault(bisect.bisect_left(times, timestamp(call.at)), []).append(call)
+        at = timestamp(call.at)
+        if cutoff is None or at >= cutoff:  # older ones are in the hourly totals
+            by_turn.setdefault(bisect.bisect_left(times, at), []).append(call)
 
     changed: dict[int, str] = {}  # turns.id -> recorded_at
     unclaimed = by_turn.pop(len(turns), [])
