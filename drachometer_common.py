@@ -532,22 +532,24 @@ def _link_tool_calls(conn: sqlite3.Connection) -> None:
     )
 
 
+def valid_tool_count(name: object, count: object) -> bool:
+    return (isinstance(name, str) and 0 < len(name) <= 256
+            and type(count) is int and 0 < count < 2 ** 53)
+
+
 def encode_tool_counts(counts: dict) -> str:
+    counts = {k: v for k, v in counts.items() if valid_tool_count(k, v)}
     return json.dumps(counts, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def decode_tool_counts(text: object) -> dict[str, int]:
     try:
         data = json.loads(text) if isinstance(text, str) else None
-    except ValueError:
+    except (ValueError, RecursionError):
         return {}
     if not isinstance(data, dict):
         return {}
-    return {
-        k: v for k, v in data.items()
-        if isinstance(k, str) and k and len(k) <= 256
-        and type(v) is int and 0 < v < 2 ** 53
-    }
+    return {k: v for k, v in data.items() if valid_tool_count(k, v)}
 
 
 def update_tool_counts(conn: sqlite3.Connection, turn_pk: int) -> str:

@@ -192,6 +192,21 @@ class HourlyTotalsTest(test_mesh.MeshTestBase):
             total(self.conn, "machine_id, turns, session_starts, input_tokens, tool_counts, model_key"),
             (self.me, 1, 1, 10, '{"Bash":2,"Read":1}', "claude-opus-4-8"))
 
+    def test_invalid_tool_names_are_filtered_locally_and_on_backfill(self):
+        counts = {"x" * 256: 1, "y" * 257: 1, "": 1}
+        for name in counts:
+            self._tool(name)
+        self._stop()
+        expected = {"x" * 256: 1}
+        stored = self.conn.execute("SELECT tool_counts FROM turns").fetchone()[0]
+        self.assertEqual(json.loads(stored), expected)
+
+        self.conn.execute("UPDATE turns SET tool_counts = ?", (json.dumps(counts),))
+        mesh.backfill(self.conn, self.me)
+        payload = json.loads(self.conn.execute("SELECT payload FROM oplog").fetchone()[0])
+        self.assertEqual(json.loads(payload["tool_counts"]), expected)
+        self.assertEqual(payload["input_tokens"], 10)
+
     def test_calls_count_toward_the_stop_that_follows_them(self):
         # The numbers as they really arrive: each tool result adds one, and the
         # first call of a turn can repeat the number of the turn before.
