@@ -745,9 +745,10 @@ def _read_transcript_file(path: Path, subagent: bool, calls: dict[str, ApiCall],
                 continue
             at = str(entry.get("timestamp") or "").replace("Z", "+00:00")
             if entry.get("type") == "user":
+                if not subagent and at > until:
+                    break  # queued for the next turn
                 user_lines += 1
-                if at <= until:  # a prompt queued for the next turn is no sign of anything
-                    finished = False
+                finished = False
                 continue
             message = entry.get("message")
             if not isinstance(message, dict) or not message.get("model"):
@@ -781,15 +782,16 @@ def read_transcript(path: Path, until: str = "9999") -> Transcript:
     return Transcript(sorted(calls.values(), key=lambda call: call.at), user_lines, finished)
 
 
-def read_finished_transcript(path: Path) -> Transcript:
+def read_finished_transcript(path: Path, until: str | None = None) -> Transcript:
     """Like read_transcript, but gives the turn's final message a moment to arrive."""
+    until = until or datetime.now(timezone.utc).isoformat()
     deadline = time.monotonic() + FINAL_MESSAGE_WAIT
     size, transcript = -1, Transcript([], 0, False)
     while True:
         current = path.stat().st_size
         if current != size:
             size = current
-            transcript = read_transcript(path, datetime.now(timezone.utc).isoformat())
+            transcript = read_transcript(path, until)
         if transcript.finished or time.monotonic() >= deadline:
             return transcript
         time.sleep(0.05)

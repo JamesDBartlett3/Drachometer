@@ -99,14 +99,22 @@ class StopUsageTest(TranscriptTestCase):
     def test_waits_for_the_final_message(self):
         common.FINAL_MESSAGE_WAIT = 5
         self._write(self._prompt(9), self._reply("m1", 5, 8), self._result(7))
-        final = self._reply("m2", 7, 1, stop="end_turn")
-        timer = threading.Timer(0.2, self._write, [final])
+
+        def append_final():
+            self.clock = datetime.now(timezone.utc)
+            self._write(self._reply("m2", 7, stop="end_turn"), self._prompt())
+
+        timer = threading.Timer(0.2, append_final)
         timer.start()
         started = time.monotonic()
         self._stop()
         timer.join()
         self.assertEqual(self._turns(), [("turn-2", 12)])
         self.assertLess(time.monotonic() - started, 4)
+        self.clock = datetime.now(timezone.utc)
+        self._write(self._reply("m3", 100, stop="end_turn"))
+        self._stop()
+        self.assertEqual(self._turns(), [("turn-2", 12), ("turn-3", 100)])
 
     def test_a_message_that_came_too_late_goes_to_its_own_turn(self):
         self._write(self._prompt(90), self._reply("m1", 5, 80), self._result(70))
