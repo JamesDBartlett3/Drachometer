@@ -543,7 +543,11 @@ def decode_tool_counts(text: object) -> dict[str, int]:
         return {}
     if not isinstance(data, dict):
         return {}
-    return {k: v for k, v in data.items() if type(v) is int and v > 0}
+    return {
+        k: v for k, v in data.items()
+        if isinstance(k, str) and k and len(k) <= 256
+        and type(v) is int and 0 < v < 2 ** 53
+    }
 
 
 def update_tool_counts(conn: sqlite3.Connection, turn_pk: int) -> str:
@@ -779,12 +783,13 @@ def read_transcript(path: Path, until: str = "9999") -> Transcript:
 
 def read_finished_transcript(path: Path) -> Transcript:
     """Like read_transcript, but gives the turn's final message a moment to arrive."""
-    now, deadline = datetime.now(timezone.utc).isoformat(), time.monotonic() + FINAL_MESSAGE_WAIT
+    deadline = time.monotonic() + FINAL_MESSAGE_WAIT
     size, transcript = -1, Transcript([], 0, False)
     while True:
         current = path.stat().st_size
         if current != size:
-            size, transcript = current, read_transcript(path, now)
+            size = current
+            transcript = read_transcript(path, datetime.now(timezone.utc).isoformat())
         if transcript.finished or time.monotonic() >= deadline:
             return transcript
         time.sleep(0.05)
@@ -857,10 +862,10 @@ def update_session_usage(conn: sqlite3.Connection, machine_id: str, session_id: 
     times = [row[2] for row in turns]
     by_turn: dict[int, list[ApiCall]] = {}
     for call in calls:
-        if call.at >= purged_before:  # older ones are in the hourly totals
+        if call.at >= purged_before:
             by_turn.setdefault(bisect.bisect_left(times, call.at), []).append(call)
 
-    changed: dict[int, str] = {}  # turns.id -> recorded_at
+    changed: dict[int, str] = {}
     unclaimed = by_turn.pop(len(turns), [])
     abandoned = datetime.fromtimestamp(time.time() - INTERRUPTED_AFTER, timezone.utc).isoformat()
     if record_interrupted and unclaimed and unclaimed[-1].at < abandoned \

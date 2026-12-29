@@ -602,6 +602,19 @@ def _payload_is_well_typed(entity: str, payload: dict) -> bool:
         return False
     if not all(_is_count(payload.get(key, 0)) for key in _PAYLOAD_COUNTS):
         return False
+    if "tool_counts" in payload:
+        if not isinstance(payload["tool_counts"], str):
+            return False
+        try:
+            parsed = json.loads(payload["tool_counts"])
+        except (ValueError, TypeError):
+            return False
+        if not isinstance(parsed, dict):
+            return False
+        if any(not isinstance(k, str) or len(k) > 256
+               or type(v) is not int or v <= 0 or v >= 2 ** 53
+               for k, v in parsed.items()):
+            return False
     return all(
         isinstance(value, _SCALAR_TYPES) or value is None
         for value in payload.values()
