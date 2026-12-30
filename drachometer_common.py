@@ -532,13 +532,7 @@ def _link_tool_calls(conn: sqlite3.Connection) -> None:
     )
 
 
-def valid_tool_count(name: object, count: object) -> bool:
-    return (isinstance(name, str) and 0 < len(name) <= 256
-            and type(count) is int and 0 < count < 2 ** 53)
-
-
 def encode_tool_counts(counts: dict) -> str:
-    counts = {k: v for k, v in counts.items() if valid_tool_count(k, v)}
     return json.dumps(counts, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
@@ -549,7 +543,7 @@ def decode_tool_counts(text: object) -> dict[str, int]:
         return {}
     if not isinstance(data, dict):
         return {}
-    return {k: v for k, v in data.items() if valid_tool_count(k, v)}
+    return {k: v for k, v in data.items() if type(v) is int and v > 0}
 
 
 def update_tool_counts(conn: sqlite3.Connection, turn_pk: int) -> str:
@@ -835,7 +829,8 @@ def own_calls(conn: sqlite3.Connection, session_id: str, path: Path,
 
 def update_session_usage(conn: sqlite3.Connection, machine_id: str, session_id: str,
                          calls: list[ApiCall], latest_only: bool = False,
-                         record_interrupted: bool = False) -> list[int]:
+                         record_interrupted: bool = False,
+                         origin: tuple = (None, None)) -> list[int]:
     """Set the usage of this machine's turns in a session from its API calls;
     returns the ids of the rows that changed. Does not commit.
 
@@ -843,7 +838,8 @@ def update_session_usage(conn: sqlite3.Connection, machine_id: str, session_id: 
     were purged here, must not lower what was recorded. ``latest_only`` stops at
     the last two turns, the only ones that can still change while a session
     runs. ``record_interrupted`` gives calls after the last turn a turn of their
-    own once they are old enough that no Stop will follow.
+    own once they are old enough that no Stop will follow. ``origin`` is the
+    (cwd, branch) for such a turn in a session that has no turn yet.
     """
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
@@ -859,7 +855,7 @@ def update_session_usage(conn: sqlite3.Connection, machine_id: str, session_id: 
             extras.setdefault(row[1].split("#", 1)[0], []).append(row)
         else:
             turns.append(row)
-    if not turns:
+    if not turns and not record_interrupted:
         return []
 
     purged_before = get_meta(conn, PURGED_BEFORE_KEY) or ""
@@ -879,13 +875,15 @@ def update_session_usage(conn: sqlite3.Connection, machine_id: str, session_id: 
         if cutoff is None or at >= cutoff:  # older ones are in the hourly totals
             by_turn.setdefault(bisect.bisect_left(times, at), []).append(call)
 
-    changed: dict[int, str] = {}
+    changed: dict[int, str] = {}  # turns.id -> recorded_at
     unclaimed = by_turn.pop(len(turns), [])
     abandoned = datetime.fromtimestamp(time.time() - INTERRUPTED_AFTER, timezone.utc).isoformat()
+    # What the new turn takes from the one before it; a first turn has none.
+    previous = turns[-1] if turns else (None, None, None, machine_id, None, *origin)
     if record_interrupted and unclaimed and unclaimed[-1].at < abandoned \
-            and turns[-1][3] == machine_id:
+            and previous[3] == machine_id:
         by_turn[len(turns)] = unclaimed
-        turns.append(_insert_interrupted_turn(conn, session_id, turns[-1], unclaimed))
+        turns.append(_insert_interrupted_turn(conn, session_id, previous, unclaimed))
         changed[turns[-1][0]] = turns[-1][2]
 
     for index in range(max(0, len(turns) - 2) if latest_only else 0, len(turns)):
@@ -942,12 +940,27 @@ def _insert_interrupted_turn(conn: sqlite3.Connection, session_id: str, previous
     cwd, branch = previous[5:7]
     turn_pk = conn.execute(
         """INSERT INTO turns (session_id, turn_id, recorded_at, machine_id, cwd, git_branch,
-               stop_reason, session_start) VALUES (?, ?, ?, ?, ?, ?, 'interrupted', 0)""",
-        (session_id, *row, cwd, branch)).lastrowid
+               stop_reason, session_start)
+           VALUES (?, ?, ?, ?, ?, ?, 'interrupted',
+                   NOT EXISTS (SELECT 1 FROM turns WHERE session_id = ?))""",
+        (session_id, *row, cwd, branch, session_id)).lastrowid
     conn.execute("UPDATE tool_calls SET turn_pk = ? WHERE session_id = ? AND turn_pk IS NULL",
                  (turn_pk, session_id))
     update_tool_counts(conn, turn_pk)
     return (turn_pk, *row, None, cwd, branch, 0, 0, 0, 0)
+
+
+def _transcript_origin(path: Path) -> tuple[str | None, str | None]:
+    """The (cwd, git branch) a transcript was written in."""
+    with path.open("rb") as fh:
+        for line in fh:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict) and entry.get("cwd"):
+                return str(entry["cwd"]), str(entry.get("gitBranch") or "") or None
+    return None, None
 
 
 def catch_up_with_transcripts(conn: sqlite3.Connection, machine_id: str, checked: dict,
@@ -964,19 +977,27 @@ def catch_up_with_transcripts(conn: sqlite3.Connection, machine_id: str, checked
     last = float(get_meta(conn, TRANSCRIPTS_READ_KEY) or 0)
     sessions = {row[0] for row in conn.execute(
         "SELECT DISTINCT session_id FROM turns WHERE machine_id = ?", (machine_id,))}
+    # Sessions interrupted before their first Stop have tool calls but no turn.
+    unstopped = {row[0] for row in conn.execute(
+        "SELECT DISTINCT session_id FROM tool_calls WHERE turn_pk IS NULL"
+        " AND session_id NOT IN (SELECT session_id FROM turns)")}
     total, complete = 0, True
     for path in PROJECTS_DIR.glob("*/*.jsonl"):
-        if path.stem not in sessions:
+        if path.stem not in sessions and path.stem not in unstopped:
             continue
         try:
             stats = [file.stat() for file in _transcript_files(path)]
             modified = max(s.st_mtime for s in stats)
-            state = (sum(s.st_size for s in stats), now - modified > INTERRUPTED_AFTER)
+            idle = now - modified > INTERRUPTED_AFTER
+            state = (sum(s.st_size for s in stats), idle)
             if modified < last - 2 * INTERRUPTED_AFTER or checked.get(path) == state:
                 continue
             calls = own_calls(conn, path.stem, path, read_transcript(path).calls)
-            changed = update_session_usage(conn, machine_id, path.stem, calls,
-                                           record_interrupted=True)
+            # A first turn may simply still be running, so wait for silence.
+            first = path.stem in unstopped
+            changed = update_session_usage(
+                conn, machine_id, path.stem, calls, record_interrupted=idle or not first,
+                origin=_transcript_origin(path) if first else (None, None))
             if changed and on_change:
                 on_change(conn, changed)
             conn.commit()

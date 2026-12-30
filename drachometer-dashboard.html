@@ -1547,8 +1547,11 @@
         ensureDbSchema();
         // SQLite keeps text that was put in a number column, and text must
         // neither be added up nor reach the page as markup.
-        const counts = ["input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens"];
-        ["turns", "usage_hourly"].forEach((table) =>
+        const tokens = ["input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens"];
+        [
+          ["turns", ["session_start", ...tokens]],
+          ["usage_hourly", ["turns", "session_starts", ...tokens]],
+        ].forEach(([table, counts]) =>
           DB.run(`UPDATE ${table} SET ${counts.map((c) => `${c} = CAST(${c} AS INTEGER)`).join(", ")}
             WHERE ${counts.map((c) => `typeof(${c}) = 'text'`).join(" OR ")}`),
         );
@@ -1556,24 +1559,33 @@
         renderMachinePicker();
       }
 
+      // Only whole positive numbers: a peer or an opened database can put any
+      // JSON here, and these values reach the page.
       function toolCountsOf(row) {
         try {
-          return Object.entries(JSON.parse(row.tool_counts || "{}"));
+          return Object.entries(JSON.parse(row.tool_counts || "{}")).filter(
+            ([, n]) => Number.isSafeInteger(n) && n > 0,
+          );
         } catch {
           return [];
         }
       }
 
-      // Calls per tool, plus the tokens of the turns that used it. An hourly
-      // total cannot say which of its turns used a tool, so those add calls only.
+      // Calls per tool, plus the tokens of the turns that used it. A turn's
+      // second model has a row of its own (turns = 0) that shares the turn's
+      // tools. An hourly total cannot say which of its turns used a tool, so
+      // those add calls only.
       function computeToolRows(rows) {
         const byTool = new Map();
+        const turnOf = (r) => `${r.session_id} ${r.recorded_at}`;
+        const mainRows = new Map(rows.filter((r) => r.turns && !r.is_total).map((r) => [turnOf(r), r]));
         rows.forEach((r) => {
-          toolCountsOf(r).forEach(([name, n]) => {
+          const second = !r.turns && !r.is_total;
+          toolCountsOf(second ? mainRows.get(turnOf(r)) || r : r).forEach(([name, n]) => {
             if (!byTool.has(name))
               byTool.set(name, { tool_name: name, n: 0, partial: false, ...blankAgg() });
             const tool = byTool.get(name);
-            tool.n += n;
+            if (!second) tool.n += n;
             if (r.is_total) tool.partial = true;
             else addTurn(tool, r);
           });
@@ -2530,7 +2542,7 @@
 
         // Per-row cost using each row's own model.
         const allTurns = query(`
-    SELECT t.recorded_at, t.turns, t.is_total, t.tool_counts,
+    SELECT t.recorded_at, t.session_id, t.turns, t.is_total, t.tool_counts,
            t.input_tokens, t.output_tokens, t.cache_read_tokens,
            t.cache_creation_tokens, t.cwd, t.git_branch, t.model,
            m.input_price_per_mtok, m.output_price_per_mtok,

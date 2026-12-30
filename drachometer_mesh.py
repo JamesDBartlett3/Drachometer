@@ -481,7 +481,7 @@ def turn_payload(row: dict) -> dict:
         "git_branch": row.get("git_branch"),
         "model_key": row.get("model_key"),
         "machine_id": row.get("machine_id"),
-        "tool_counts": common.encode_tool_counts(common.decode_tool_counts(row.get("tool_counts"))),
+        "tool_counts": row.get("tool_counts") or "{}",
         "session_start": 1 if row.get("session_start") else 0,
     }
 
@@ -602,17 +602,6 @@ def _payload_is_well_typed(entity: str, payload: dict) -> bool:
         return False
     if not all(_is_count(payload.get(key, 0)) for key in _PAYLOAD_COUNTS):
         return False
-    if "tool_counts" in payload:
-        if not isinstance(payload["tool_counts"], str):
-            return False
-        try:
-            parsed = json.loads(payload["tool_counts"])
-        except (ValueError, TypeError, RecursionError):
-            return False
-        if not isinstance(parsed, dict):
-            return False
-        if not all(common.valid_tool_count(k, v) for k, v in parsed.items()):
-            return False
     return all(
         isinstance(value, _SCALAR_TYPES) or value is None
         for value in payload.values()

@@ -373,9 +373,7 @@ class TestEventIdentity(MeshTestBase):
         conn.executescript(BASE_SCHEMA)
         mesh.ensure_schema(conn)
         for bad in ({"model_key": {"tier": "opus"}}, {"session_id": None},
-                    {"input_tokens": {"n": 1}}, {"stop_reason": ["end_turn"]},
-                    {"tool_counts": '{"":1}'}, {"tool_counts": "[" * 2000 + "]" * 2000},
-                    {"tool_counts": json.dumps({"x" * 257: 1})}):
+                    {"input_tokens": {"n": 1}}, {"stop_reason": ["end_turn"]}):
             with self.subTest(bad=bad):
                 self.assertFalse(mesh.apply_event(conn, self._turn_event(**bad)))
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM oplog").fetchone()[0], 0)

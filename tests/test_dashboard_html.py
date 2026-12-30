@@ -126,6 +126,21 @@ class UsageQueryTest(unittest.TestCase):
         self.conn.executescript(self.sql)
         return self.conn.execute(f"SELECT {columns} FROM usage WHERE {where}").fetchall()
 
+    def test_text_stored_in_a_count_column_never_reaches_the_page(self):
+        self._turn("m", "s", "2026-01-01T08:00:00+00:00", tokens=HOSTILE)
+        self.conn.execute(
+            "INSERT INTO usage_hourly VALUES ('m', '2026-01-01T07', '', '', '',"
+            " ?, ?, ?, 0, 0, 0, '{}', 0)", ("2" + HOSTILE, "1" + HOSTILE, HOSTILE))
+        self.conn.execute("UPDATE turns SET session_start = ?", (HOSTILE,))
+        # Run the page's own prepareDb(), collecting the SQL it would execute.
+        statements = run_js(self, """const sql = [], DB = {run: (s) => sql.push(s)};
+            const ensureDbSchema = () => {}, renderMachinePicker = () => {}, USAGE_SQL = "";
+            """ + js("prepareDb") + "prepareDb(); console.log(JSON.stringify(sql.filter(Boolean)));")
+        for statement in statements:
+            self.conn.execute(statement)
+        kinds = self._usage("typeof(turns), typeof(session_starts), typeof(input_tokens)")
+        self.assertEqual(kinds, [("integer",) * 3] * 2)
+
     def test_an_hour_is_read_from_turns_or_totals_never_both(self):
         for hour in ("08", "09"):
             for i in range(3):
@@ -197,6 +212,21 @@ class MachinesAndToolsTest(unittest.TestCase):
             console.log(JSON.stringify(computeToolRows({json.dumps(rows)})));""")
         self.assertEqual([(t["tool_name"], t["n"], t["input_tokens"], t["partial"]) for t in tools],
                          [("Bash", 9, 10, True), ("Read", 1, 10, False)])
+
+    def test_a_second_model_counts_toward_its_turns_tools(self):
+        turn = {"session_id": "s", "recorded_at": "t", "is_total": 0}
+        rows = [{**turn, "turns": 1, "input_tokens": 10, "tool_counts": '{"Bash":2}'},
+                {**turn, "turns": 0, "input_tokens": 5, "tool_counts": "{}"}]
+        tools = run_js(self, "const costOf = () => 1;" + "".join(
+            js(n) for n in ("blankAgg", "addTurn", "toolCountsOf", "computeToolRows")) + f"""
+            console.log(JSON.stringify(computeToolRows({json.dumps(rows)})));""")
+        self.assertEqual([(t["n"], t["turns"], t["input_tokens"]) for t in tools], [(2, 1, 15)])
+
+    def test_text_stored_as_a_tool_count_is_dropped(self):
+        counts = json.dumps({"Bash": HOSTILE, "Read": 2, "Edit": [1], "Grep": -1})
+        entries = run_js(self, js("toolCountsOf") + f"""
+            console.log(JSON.stringify(toolCountsOf({{tool_counts: {json.dumps(counts)}}})));""")
+        self.assertEqual(entries, [["Read", 2]])
 
     def _warning(self, needs_update, peers, newest="0.0.7"):
         warning = {"this_machine": {"name": "desk", "version": "0.0.6", "needs_update": needs_update},

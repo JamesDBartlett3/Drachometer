@@ -307,6 +307,24 @@ class CatchUpTest(TranscriptTestCase):
         self._catch_up()
         self.assertEqual([t[1] for t in self._turns()], [5, 70, 1])
 
+    def test_a_session_interrupted_in_its_first_turn_is_recorded(self):
+        path = self._write({**self._prompt(8000), "cwd": "/w", "gitBranch": "main"},
+                           self._reply("m1", 70, 7000))
+        self.conn.execute(
+            "INSERT INTO tool_calls (session_id, turn_id, recorded_at, tool_name)"
+            " VALUES ('s', 'turn-1', ?, 'Bash')", (self._time(6990).replace("Z", "+00:00"),))
+        self.conn.commit()
+        self.assertEqual(self._catch_up(), 0)  # just written, so it may still be running
+        quiet = time.time() - 1.5 * common.INTERRUPTED_AFTER
+        os.utime(path, (quiet, quiet))
+        self.assertEqual(self._catch_up(), 1)
+        self.assertEqual(self._catch_up(), 0)
+        self.assertEqual(
+            self._turns("turn_id, output_tokens, tool_counts, cwd, git_branch, session_start"),
+            [("interrupted-m1", 70, '{"Bash":1}', "/w", "main", 1)])
+        self.assertEqual(total(self.conn, "SUM(turns), SUM(session_starts), SUM(output_tokens)"),
+                         (1, 1, 70))
+
     def test_a_running_turn_is_left_alone(self):
         self._old_turn(1, 900, tokens=5)
         self._write(self._prompt(990), self._reply("m1", 5, 980, stop="end_turn"),
