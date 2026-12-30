@@ -435,7 +435,7 @@ def record_machine_name(conn: sqlite3.Connection, machine_id: str, name: str,
     updated_at = updated_at or datetime.now(timezone.utc).isoformat()
     held = conn.execute(
         "SELECT name, updated_at FROM machines WHERE machine_id = ?", (machine_id,)).fetchone()
-    if held and (held[0] == name or held[1] >= updated_at):
+    if held and held[1] >= updated_at:
         return
     conn.execute("INSERT OR REPLACE INTO machines(machine_id, name, updated_at) VALUES (?, ?, ?)",
                  (machine_id, name, updated_at))

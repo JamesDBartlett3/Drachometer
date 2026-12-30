@@ -264,6 +264,12 @@ class HourlyTotalsTest(test_mesh.MeshTestBase):
         common.merge_own_totals(self.conn, self.me, [older], from_peer=False)
         self.assertEqual(total(self.conn, "output_tokens"), (100,))
 
+    def test_a_name_taken_back_beats_a_late_record_of_the_one_between(self):
+        for name, day in (("A", 1), ("A", 3), ("B", 2)):
+            common.record_machine_name(self.conn, "m", name, f"2026-01-0{day}T00:00:00+00:00")
+        self.assertEqual(self.conn.execute(
+            "SELECT name FROM machines WHERE machine_id = 'm'").fetchone(), ("A",))
+
     def test_recounting_never_lowers_a_total(self):
         at = hours_ago(5)
         for i in range(3):
