@@ -647,7 +647,7 @@ def merge_own_totals(conn: sqlite3.Connection, machine_id: str, rows: list[tuple
 
     Needed after the database was reset (peers then hold newer totals than we
     do) and when an old copy is imported. For each key the row covering more
-    turns wins. Every row that peers may not have yet gets a new revision, or
+    turns, then more tokens, wins. Every row that peers may not have yet gets a new revision, or
     they would never ask for it.
     """
     if not conn.in_transaction:
@@ -659,7 +659,7 @@ def merge_own_totals(conn: sqlite3.Connection, machine_id: str, rows: list[tuple
     next_rev = 1 + max((row[-1] for row in (*held.values(), *rows)), default=0)
     conn.execute("DELETE FROM usage_hourly WHERE machine_id = ?", (machine_id,))
     for key in sorted(held.keys() | theirs.keys()):
-        best = max((r[key] for r in (theirs, held) if key in r), key=lambda row: row[5])
+        best = max((r[key] for r in (theirs, held) if key in r), key=lambda row: (row[5], sum(row[7:11])))
         known = known_to_peers.get(key)
         if known and known[:-1] == best[:-1]:
             store_totals_row(conn, known)

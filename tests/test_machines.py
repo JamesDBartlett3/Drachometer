@@ -257,6 +257,13 @@ class HourlyTotalsTest(test_mesh.MeshTestBase):
         self.conn.execute("UPDATE turns SET output_tokens = 10")
         self.assertEqual(common.refresh_hourly_totals(self.conn, self.me), 0)
 
+    def test_an_older_copy_does_not_lower_a_total(self):
+        row = [self.me, "2026-01-01T09", "", "", "", 1, 1, 0, 100, 0, 0, "{}", 2]
+        common.store_totals_row(self.conn, tuple(row))
+        older = tuple(row[:8] + [7] + row[9:12] + [1])
+        common.merge_own_totals(self.conn, self.me, [older], from_peer=False)
+        self.assertEqual(total(self.conn, "output_tokens"), (100,))
+
     def test_recounting_never_lowers_a_total(self):
         at = hours_ago(5)
         for i in range(3):
