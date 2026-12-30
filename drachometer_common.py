@@ -910,14 +910,15 @@ def update_session_usage(conn: sqlite3.Connection, machine_id: str, session_id: 
     abandoned = datetime.fromtimestamp(time.time() - INTERRUPTED_AFTER, timezone.utc).isoformat()
     # What the new turn takes from the one before it; a first turn has none.
     previous = turns[-1] if turns else (None, None, None, machine_id, None, *origin)
-    moved_from = None
+    left_hour = None  # one a carried-on turn moved out of
     if record_interrupted and unclaimed and unclaimed[-1].at < abandoned \
             and previous[3] == machine_id:
         waiting = None if prompts is None else waiting_turn(conn, session_id, prompts)
         if waiting:
-            moved_from = waiting[1]
             by_turn.setdefault(len(turns) - 1, []).extend(unclaimed)
             turns[-1] = _extend_interrupted_turn(conn, session_id, previous, unclaimed)
+            if hour_of(waiting[1]) != hour_of(turns[-1][2]):
+                left_hour = hour_of(waiting[1])
         else:
             by_turn[len(turns)] = unclaimed
             turns.append(_insert_interrupted_turn(conn, session_id, previous, unclaimed))
@@ -963,10 +964,9 @@ def update_session_usage(conn: sqlite3.Connection, machine_id: str, session_id: 
                        cache_creation_tokens = excluded.cache_creation_tokens""", row)
             changed[conn.execute("SELECT id FROM turns WHERE session_id = ? AND turn_id = ?",
                                  row[:2]).fetchone()[0]] = recorded_at
-    hours = {hour_of(at) for at in changed.values()}
-    _refresh_hours(conn, machine_id, hours)
-    if moved_from and hour_of(moved_from) not in hours:
-        refresh_hourly_totals(conn, machine_id, {hour_of(moved_from)}, force=True)
+    if left_hour:  # first: without force, an hour with fewer turns is left as it was
+        refresh_hourly_totals(conn, machine_id, {left_hour}, force=True)
+    _refresh_hours(conn, machine_id, {hour_of(at) for at in changed.values()})
     return list(changed)
 
 

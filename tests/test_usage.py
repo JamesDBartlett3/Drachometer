@@ -345,6 +345,22 @@ class CatchUpTest(TranscriptTestCase):
                          [("interrupted-m1", 27, "end_turn", '{"Read":1}')])
         self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (1, 27))
 
+    def test_a_waiting_turn_that_moves_on_leaves_its_old_hour(self):
+        self.conn.execute(
+            "INSERT INTO turns (session_id, turn_id, recorded_at, machine_id)"
+            " VALUES ('s', 'turn-1', '2026-01-01T09:10:00+00:00', ?)", (self.me,))
+
+        def call(message_id, clock, output):
+            return common.ApiCall(message_id, f"2026-01-01T{clock}:00+00:00", OPUS,
+                                  (0, output, 0, 0), None, False)
+
+        for calls in ([call("m1", "09:05", 5), call("m2", "09:30", 70)],
+                      # turn-1 grows too, so the old hour is recounted in the same pass
+                      [call("m1", "09:05", 6), call("m2", "09:30", 70), call("m3", "11:00", 1)]):
+            common.update_session_usage(self.conn, self.me, "s", calls,
+                                        record_interrupted=True, prompts=[])
+        self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (2, 77))
+
     def test_a_running_turn_is_left_alone(self):
         self._old_turn(1, 900, tokens=5)
         self._write(self._prompt(990), self._reply("m1", 5, 980, stop="end_turn"),
