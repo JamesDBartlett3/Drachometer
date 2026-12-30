@@ -879,19 +879,23 @@ def own_calls(conn: sqlite3.Connection, session_id: str, path: Path,
     return [call for call in calls if call.message_id not in copied]
 
 
-def waiting_turn(conn: sqlite3.Connection, session_id: str,
+def waiting_turn(conn: sqlite3.Connection, session_id: str, calls: list[ApiCall],
                  prompts: list[str]) -> tuple[str, str, str | None] | None:
     """(turn_id, recorded_at, stop_reason) of the session's last turn, if it was
     once written off as interrupted and nothing new has been said since: it was
     only waiting, on a permission prompt for example, and is still the current
-    turn, also after a Stop has completed it."""
+    turn. That includes a repeat of the Stop that completed it, which has no call
+    of its own to add."""
     row = conn.execute(
         "SELECT turn_id, recorded_at, stop_reason FROM turns WHERE session_id = ?"
         " AND instr(turn_id, '#') = 0 ORDER BY recorded_at DESC, id DESC LIMIT 1",
         (session_id,)).fetchone()
-    if row and row[0].startswith("interrupted-") and not any(at > row[1] for at in prompts):
-        return tuple(row)
-    return None
+    if not row or not row[0].startswith("interrupted-") or any(at > row[1] for at in prompts):
+        return None
+    # A queued prompt can be stamped before the reply it waited behind.
+    if row[2] != "interrupted" and any(c.at > row[1] and not c.subagent for c in calls):
+        return None
+    return tuple(row)
 
 
 def update_session_usage(conn: sqlite3.Connection, machine_id: str, session_id: str,
@@ -952,7 +956,7 @@ def update_session_usage(conn: sqlite3.Connection, machine_id: str, session_id: 
     left = set()  # the hour a carried-on turn moved out of
     if record_interrupted and unclaimed and unclaimed[-1].at < abandoned \
             and previous[3] == machine_id:
-        waiting = None if prompts is None else waiting_turn(conn, session_id, prompts)
+        waiting = None if prompts is None else waiting_turn(conn, session_id, calls, prompts)
         if waiting and waiting[2] == "interrupted":  # a completed one is left as it is
             left = {hour_of(waiting[1])}
             by_turn.setdefault(len(turns) - 1, []).extend(unclaimed)

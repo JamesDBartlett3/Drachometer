@@ -338,7 +338,7 @@ def handle_stop(conn: sqlite3.Connection, payload: dict, machine_id: str,
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
     # A turn written off while it waited on the user keeps its row.
-    waiting = None if prompts is None else common.waiting_turn(conn, session_id, prompts)
+    waiting = None if prompts is None else common.waiting_turn(conn, session_id, calls, prompts)
     turn_id = waiting[0] if waiting else derive_turn_id(payload, user_lines)
     model_id = common.ensure_model_row(conn, payload.get("model") or message.get("model"))
     usage = payload.get("usage") or message.get("usage") or {}

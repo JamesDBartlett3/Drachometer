@@ -375,6 +375,19 @@ class CatchUpTest(TranscriptTestCase):
         self._catch_up()
         self.assertEqual(self._turns(), [("turn-1", 5), ("interrupted-m1", 16)])
 
+    def test_a_prompt_queued_behind_a_resumed_turn_starts_its_own(self):
+        self._old_turn(1, 20000, tokens=5)
+        self._write(self._prompt(20100), self._reply("m0", 5, 20050, stop="end_turn"),
+                    self._prompt(9000), self._reply("m1", 7, 8900))
+        self._catch_up()  # written off while it waited
+        self._write(self._result(9), self._reply("m2", 9, 5, stop="end_turn"))
+        self._stop(ago=5)  # recorded at its final reply
+        # queued while that reply was still being written, so stamped no later
+        self._write(self._prompt(6), self._reply("m3", 1, 1, stop="end_turn"))
+        self._stop()
+        self.assertEqual(self._turns(),
+                         [("turn-1", 5), ("interrupted-m1", 16), ("turn-4", 1)])
+
     def test_a_waiting_turn_that_moves_on_leaves_its_old_hour(self):
         self.conn.execute(
             "INSERT INTO turns (session_id, turn_id, recorded_at, machine_id)"
