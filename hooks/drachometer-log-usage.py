@@ -142,6 +142,10 @@ def purge_old_records(conn: sqlite3.Connection, retention_days: int) -> None:
     cutoff = common.hour_of(oldest.isoformat()) + ":"
     if common.get_meta(conn, common.TRANSCRIPTS_READ_KEY) is None:
         repair_before_purge(conn, cutoff)
+    # One transaction from totalling to deleting, so a turn the mesh daemon adds
+    # in between cannot be deleted without having been counted.
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
     if conn.execute("SELECT 1 FROM turns WHERE recorded_at < ? LIMIT 1", (cutoff,)).fetchone():
         common.save_totals_before_purge(conn, cutoff)
     conn.execute("DELETE FROM tool_calls WHERE recorded_at < ?", (cutoff,))

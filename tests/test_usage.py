@@ -3,6 +3,7 @@
 
 import json
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -378,6 +379,22 @@ class CatchUpTest(TranscriptTestCase):
         hook.purge_old_records(self.conn, 30)  # before the server ever read a transcript
         self.assertEqual(self._turns(), [])
         self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (1, 12))
+
+    def test_nothing_can_be_added_between_totalling_and_purging(self):
+        self._old_turn(1, 40 * 24 * 3600)
+        other = sqlite3.connect(self.tmp / "usage.db", timeout=0)
+        self.addCleanup(other.close)
+        real = common.save_totals_before_purge
+        self.addCleanup(setattr, common, "save_totals_before_purge", real)
+
+        def total_then_write(conn, cutoff):
+            real(conn, cutoff)
+            with self.assertRaises(sqlite3.OperationalError):
+                other.execute("INSERT INTO turns (session_id, turn_id, recorded_at)"
+                              " VALUES ('peer', 't', '2000-01-01T00:00:00+00:00')")
+
+        common.save_totals_before_purge = total_then_write
+        hook.purge_old_records(self.conn, 30)
 
     def test_purge_watermark_filters_calls_by_utc_time(self):
         for watermark in ("2026-01-01T09:", "2026-01-01T09:00:00+00:00"):
