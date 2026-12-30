@@ -251,6 +251,12 @@ class HourlyTotalsTest(test_mesh.MeshTestBase):
             hook.purge_old_records(self.conn, 30)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 1)
 
+    def test_detail_that_counted_less_does_not_replace_a_total(self):
+        add_turn(self.conn, self.me, "s", at="2026-01-01T09:00:00+00:00", output_tokens=100)
+        common.refresh_hourly_totals(self.conn, self.me)
+        self.conn.execute("UPDATE turns SET output_tokens = 10")
+        self.assertEqual(common.refresh_hourly_totals(self.conn, self.me), 0)
+
     def test_recounting_never_lowers_a_total(self):
         at = hours_ago(5)
         for i in range(3):

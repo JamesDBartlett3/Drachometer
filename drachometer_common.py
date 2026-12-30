@@ -584,8 +584,9 @@ def refresh_hourly_totals(conn: sqlite3.Connection, machine_id: str,
                           stand_in: bool = False) -> int:
     """Recompute ``machine_id``'s totals from its turns; returns rows changed.
 
-    An hour that has fewer turns than its stored total was purged (or its turns
-    have not arrived yet), so the total is kept. ``force`` overrides that when
+    An hour that has fewer turns than its stored total, or as many turns and
+    fewer tokens, was purged (or its turns have not arrived yet), so the total is
+    kept. ``force`` overrides that when
     a turn is known to have moved out of the hour. ``stand_in`` is for another
     machine's turns: it only fills hours that have no total at all.
     """
@@ -621,10 +622,13 @@ def refresh_hourly_totals(conn: sqlite3.Connection, machine_id: str,
 
     next_rev = 0 if stand_in else 1 + (conn.execute(
         "SELECT MAX(rev) FROM usage_hourly WHERE machine_id = ?", (machine_id,)).fetchone()[0] or 0)
+    def size(totals: dict) -> tuple[int, int]:
+        return (sum(t[0] for t in totals.values()), sum(sum(t[2:6]) for t in totals.values()))
+
     changed = 0
     for hour in sorted(live if hours is None else hours):
         new, old = live.get(hour, {}), stored.get(hour, {})
-        fewer = sum(t[0] for t in new.values()) < sum(t[0] for t in old.values())
+        fewer = size(new) < size(old)
         if (stand_in and old) or (fewer and not force):
             continue
         for key in sorted(new.keys() | old.keys()):
