@@ -295,7 +295,12 @@ def handle_stop(conn: sqlite3.Connection, payload: dict, machine_id: str,
     if transcript:
         try:
             path = Path(transcript)
-            calls, user_lines, _ = common.read_finished_transcript(path)
+            calls, user_lines, finished = common.read_finished_transcript(path, now)
+            if finished:
+                # Extend attribution through the final reply, not the entire polling interval.
+                read_at = datetime.now(timezone.utc).isoformat()
+                now = next((call.at for call in reversed(calls)
+                            if not call.subagent and now < call.at <= read_at), now)
             # Only a session's first turn can contain copied history, and only
             # the latest two turns are updated below.
             if conn.execute("SELECT COUNT(*) FROM turns WHERE session_id = ?"

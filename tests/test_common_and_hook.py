@@ -295,6 +295,11 @@ class PurgeOldRecordsTest(unittest.TestCase):
                 self.assertEqual(hook.get_retention_days(), expected)
 
 
+class DecodeToolCountsTest(unittest.TestCase):
+    def test_deeply_nested_json_is_ignored_not_raised(self):
+        self.assertEqual(common.decode_tool_counts("[" * 100_000 + "]" * 100_000), {})
+
+
 class PricingFileTest(unittest.TestCase):
     def test_unusable_file_keeps_the_built_in_prices(self):
         before = json.dumps(common.MODEL_TIER_PRICING)

@@ -99,14 +99,22 @@ class StopUsageTest(TranscriptTestCase):
     def test_waits_for_the_final_message(self):
         common.FINAL_MESSAGE_WAIT = 5
         self._write(self._prompt(9), self._reply("m1", 5, 8), self._result(7))
-        final = self._reply("m2", 7, 1, stop="end_turn")
-        timer = threading.Timer(0.2, self._write, [final])
+
+        def append_final():
+            self.clock = datetime.now(timezone.utc)
+            self._write(self._reply("m2", 7, stop="end_turn"), self._prompt())
+
+        timer = threading.Timer(0.2, append_final)
         timer.start()
         started = time.monotonic()
         self._stop()
         timer.join()
         self.assertEqual(self._turns(), [("turn-2", 12)])
         self.assertLess(time.monotonic() - started, 4)
+        self.clock = datetime.now(timezone.utc)
+        self._write(self._reply("m3", 100, stop="end_turn"))
+        self._stop()
+        self.assertEqual(self._turns(), [("turn-2", 12), ("turn-3", 100)])
 
     def test_a_message_that_came_too_late_goes_to_its_own_turn(self):
         self._write(self._prompt(90), self._reply("m1", 5, 80), self._result(70))
@@ -298,6 +306,24 @@ class CatchUpTest(TranscriptTestCase):
         self._stop()
         self._catch_up()
         self.assertEqual([t[1] for t in self._turns()], [5, 70, 1])
+
+    def test_a_session_interrupted_in_its_first_turn_is_recorded(self):
+        path = self._write({**self._prompt(8000), "cwd": "/w", "gitBranch": "main"},
+                           self._reply("m1", 70, 7000))
+        self.conn.execute(
+            "INSERT INTO tool_calls (session_id, turn_id, recorded_at, tool_name)"
+            " VALUES ('s', 'turn-1', ?, 'Bash')", (self._time(6990).replace("Z", "+00:00"),))
+        self.conn.commit()
+        self.assertEqual(self._catch_up(), 0)  # just written, so it may still be running
+        quiet = time.time() - 1.5 * common.INTERRUPTED_AFTER
+        os.utime(path, (quiet, quiet))
+        self.assertEqual(self._catch_up(), 1)
+        self.assertEqual(self._catch_up(), 0)
+        self.assertEqual(
+            self._turns("turn_id, output_tokens, tool_counts, cwd, git_branch, session_start"),
+            [("interrupted-m1", 70, '{"Bash":1}', "/w", "main", 1)])
+        self.assertEqual(total(self.conn, "SUM(turns), SUM(session_starts), SUM(output_tokens)"),
+                         (1, 1, 70))
 
     def test_a_running_turn_is_left_alone(self):
         self._old_turn(1, 900, tokens=5)
