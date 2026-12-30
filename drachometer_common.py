@@ -720,6 +720,7 @@ class Transcript(NamedTuple):
     calls: list[ApiCall]
     user_lines: int  # prompts and tool results; the N in "turn-N"
     finished: bool  # the latest reply is complete
+    prompts: list[str]  # when the session was told something new; tool results aren't
 
 
 def _transcript_files(path: Path) -> list[Path]:
@@ -727,7 +728,7 @@ def _transcript_files(path: Path) -> list[Path]:
 
 
 def _read_transcript_file(path: Path, subagent: bool, calls: dict[str, ApiCall],
-                          until: str) -> tuple[int, bool]:
+                          until: str, prompts: list[str]) -> tuple[int, bool]:
     user_lines, finished = 0, False
     with path.open("rb") as fh:
         for number, line in enumerate(fh):
@@ -745,6 +746,13 @@ def _read_transcript_file(path: Path, subagent: bool, calls: dict[str, ApiCall],
                     break  # queued for the next turn
                 user_lines += 1
                 finished = False
+                content = (entry.get("message") or {}).get("content")
+                if not (subagent or entry.get("isSidechain") or entry.get("isMeta")
+                        or entry.get("isCompactSummary")) and (
+                        isinstance(content, str) or any(
+                            isinstance(b, dict) and b.get("type") != "tool_result"
+                            for b in content or [])):
+                    prompts.append(at)
                 continue
             message = entry.get("message")
             if not isinstance(message, dict) or not message.get("model"):
@@ -768,21 +776,23 @@ def _read_transcript_file(path: Path, subagent: bool, calls: dict[str, ApiCall],
 def read_transcript(path: Path, until: str = "9999") -> Transcript:
     """Every API call of a session, oldest first, including its subagents'."""
     calls: dict[str, ApiCall] = {}
+    prompts: list[str] = []
     main, *subagents = _transcript_files(path)
     for file in subagents:
         try:
-            _read_transcript_file(file, True, calls, until)
+            _read_transcript_file(file, True, calls, until, prompts)
         except OSError:
             continue
-    user_lines, finished = _read_transcript_file(main, False, calls, until)
-    return Transcript(sorted(calls.values(), key=lambda call: call.at), user_lines, finished)
+    user_lines, finished = _read_transcript_file(main, False, calls, until, prompts)
+    return Transcript(sorted(calls.values(), key=lambda call: call.at), user_lines, finished,
+                      prompts)
 
 
 def read_finished_transcript(path: Path, until: str | None = None) -> Transcript:
     """Like read_transcript, but gives the turn's final message a moment to arrive."""
     until = until or datetime.now(timezone.utc).isoformat()
     deadline = time.monotonic() + FINAL_MESSAGE_WAIT
-    size, transcript = -1, Transcript([], 0, False)
+    size, transcript = -1, Transcript([], 0, False, [])
     while True:
         current = path.stat().st_size
         if current != size:
@@ -827,10 +837,25 @@ def own_calls(conn: sqlite3.Connection, session_id: str, path: Path,
     return [call for call in calls if call.message_id not in copied]
 
 
+def waiting_turn(conn: sqlite3.Connection, session_id: str,
+                 prompts: list[str]) -> tuple[str, str] | None:
+    """(turn_id, recorded_at) of the session's last turn, if it was written off
+    as interrupted and nothing new has been said since: it was only waiting, on
+    a permission prompt for example, and is still the current turn."""
+    row = conn.execute(
+        "SELECT turn_id, recorded_at, stop_reason FROM turns WHERE session_id = ?"
+        " AND instr(turn_id, '#') = 0 ORDER BY recorded_at DESC, id DESC LIMIT 1",
+        (session_id,)).fetchone()
+    if row and row[2] == "interrupted" and not any(at > row[1] for at in prompts):
+        return row[0], row[1]
+    return None
+
+
 def update_session_usage(conn: sqlite3.Connection, machine_id: str, session_id: str,
                          calls: list[ApiCall], latest_only: bool = False,
                          record_interrupted: bool = False,
-                         origin: tuple = (None, None)) -> list[int]:
+                         origin: tuple = (None, None),
+                         prompts: list[str] | None = None) -> list[int]:
     """Set the usage of this machine's turns in a session from its API calls;
     returns the ids of the rows that changed. Does not commit.
 
@@ -839,7 +864,8 @@ def update_session_usage(conn: sqlite3.Connection, machine_id: str, session_id: 
     the last two turns, the only ones that can still change while a session
     runs. ``record_interrupted`` gives calls after the last turn a turn of their
     own once they are old enough that no Stop will follow. ``origin`` is the
-    (cwd, branch) for such a turn in a session that has no turn yet.
+    (cwd, branch) for such a turn in a session that has no turn yet. With
+    ``prompts``, a turn recorded that way and then resumed is carried on instead.
     """
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
@@ -880,10 +906,17 @@ def update_session_usage(conn: sqlite3.Connection, machine_id: str, session_id: 
     abandoned = datetime.fromtimestamp(time.time() - INTERRUPTED_AFTER, timezone.utc).isoformat()
     # What the new turn takes from the one before it; a first turn has none.
     previous = turns[-1] if turns else (None, None, None, machine_id, None, *origin)
+    moved_from = None
     if record_interrupted and unclaimed and unclaimed[-1].at < abandoned \
             and previous[3] == machine_id:
-        by_turn[len(turns)] = unclaimed
-        turns.append(_insert_interrupted_turn(conn, session_id, previous, unclaimed))
+        waiting = None if prompts is None else waiting_turn(conn, session_id, prompts)
+        if waiting:
+            moved_from = waiting[1]
+            by_turn.setdefault(len(turns) - 1, []).extend(unclaimed)
+            turns[-1] = _extend_interrupted_turn(conn, session_id, previous, unclaimed)
+        else:
+            by_turn[len(turns)] = unclaimed
+            turns.append(_insert_interrupted_turn(conn, session_id, previous, unclaimed))
         changed[turns[-1][0]] = turns[-1][2]
 
     for index in range(max(0, len(turns) - 2) if latest_only else 0, len(turns)):
@@ -926,17 +959,18 @@ def update_session_usage(conn: sqlite3.Connection, machine_id: str, session_id: 
                        cache_creation_tokens = excluded.cache_creation_tokens""", row)
             changed[conn.execute("SELECT id FROM turns WHERE session_id = ? AND turn_id = ?",
                                  row[:2]).fetchone()[0]] = recorded_at
-    _refresh_hours(conn, machine_id, {hour_of(at) for at in changed.values()})
+    hours = {hour_of(at) for at in changed.values()}
+    _refresh_hours(conn, machine_id, hours)
+    if moved_from and hour_of(moved_from) not in hours:
+        refresh_hourly_totals(conn, machine_id, {hour_of(moved_from)}, force=True)
     return list(changed)
 
 
 def _insert_interrupted_turn(conn: sqlite3.Connection, session_id: str, previous: tuple,
                              calls: list[ApiCall]) -> tuple:
     """Record a turn that never got a Stop, with the tool calls it made."""
-    last_tool = conn.execute(
-        "SELECT MAX(recorded_at) FROM tool_calls WHERE session_id = ? AND turn_pk IS NULL",
-        (session_id,)).fetchone()[0]
-    row = (f"interrupted-{calls[0].message_id}", max(calls[-1].at, last_tool or ""), previous[3])
+    row = (f"interrupted-{calls[0].message_id}", _last_activity(conn, session_id, calls),
+           previous[3])
     cwd, branch = previous[5:7]
     turn_pk = conn.execute(
         """INSERT INTO turns (session_id, turn_id, recorded_at, machine_id, cwd, git_branch,
@@ -944,10 +978,30 @@ def _insert_interrupted_turn(conn: sqlite3.Connection, session_id: str, previous
            VALUES (?, ?, ?, ?, ?, ?, 'interrupted',
                    NOT EXISTS (SELECT 1 FROM turns WHERE session_id = ?))""",
         (session_id, *row, cwd, branch, session_id)).lastrowid
+    _attach_tool_calls(conn, session_id, turn_pk)
+    return (turn_pk, *row, None, cwd, branch, 0, 0, 0, 0)
+
+
+def _extend_interrupted_turn(conn: sqlite3.Connection, session_id: str, turn: tuple,
+                             calls: list[ApiCall]) -> tuple:
+    """Move an interrupted turn on to cover what it did after being recorded."""
+    at = _last_activity(conn, session_id, calls)
+    conn.execute("UPDATE turns SET recorded_at = ? WHERE id = ?", (at, turn[0]))
+    _attach_tool_calls(conn, session_id, turn[0])
+    return (*turn[:2], at, *turn[3:])
+
+
+def _last_activity(conn: sqlite3.Connection, session_id: str, calls: list[ApiCall]) -> str:
+    last_tool = conn.execute(
+        "SELECT MAX(recorded_at) FROM tool_calls WHERE session_id = ? AND turn_pk IS NULL",
+        (session_id,)).fetchone()[0]
+    return max(calls[-1].at, last_tool or "")
+
+
+def _attach_tool_calls(conn: sqlite3.Connection, session_id: str, turn_pk: int) -> None:
     conn.execute("UPDATE tool_calls SET turn_pk = ? WHERE session_id = ? AND turn_pk IS NULL",
                  (turn_pk, session_id))
     update_tool_counts(conn, turn_pk)
-    return (turn_pk, *row, None, cwd, branch, 0, 0, 0, 0)
 
 
 def _transcript_origin(path: Path) -> tuple[str | None, str | None]:
@@ -992,12 +1046,14 @@ def catch_up_with_transcripts(conn: sqlite3.Connection, machine_id: str, checked
             state = (sum(s.st_size for s in stats), idle)
             if modified < last - 2 * INTERRUPTED_AFTER or checked.get(path) == state:
                 continue
-            calls = own_calls(conn, path.stem, path, read_transcript(path).calls)
+            transcript = read_transcript(path)
+            calls = own_calls(conn, path.stem, path, transcript.calls)
             # A first turn may simply still be running, so wait for silence.
             first = path.stem in unstopped
             changed = update_session_usage(
                 conn, machine_id, path.stem, calls, record_interrupted=idle or not first,
-                origin=_transcript_origin(path) if first else (None, None))
+                origin=_transcript_origin(path) if first else (None, None),
+                prompts=transcript.prompts)
             if changed and on_change:
                 on_change(conn, changed)
             conn.commit()

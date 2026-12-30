@@ -325,6 +325,25 @@ class CatchUpTest(TranscriptTestCase):
         self.assertEqual(total(self.conn, "SUM(turns), SUM(session_starts), SUM(output_tokens)"),
                          (1, 1, 70))
 
+    def test_a_turn_that_waited_on_the_user_is_still_one_turn(self):
+        path = self._write(self._prompt(8000), self._reply("m1", 7, 7000))
+        self.conn.execute(
+            "INSERT INTO tool_calls (session_id, turn_id, recorded_at, tool_name)"
+            " VALUES ('s', 'turn-1', ?, 'Read')", (self._time(6990).replace("Z", "+00:00"),))
+        self.conn.commit()
+        quiet = time.time() - 1.5 * common.INTERRUPTED_AFTER
+        os.utime(path, (quiet, quiet))
+        self.assertEqual(self._catch_up(), 1)  # looks interrupted
+        self._write(self._result(5000), self._reply("m2", 9, 4000))  # answered, waits again
+        self._catch_up()
+        self.assertEqual(self._turns(), [("interrupted-m1", 16)])
+        self._write(self._result(5), self._reply("m3", 11, 1, stop="end_turn"))
+        self._stop()
+        self._catch_up()
+        self.assertEqual(self._turns("turn_id, output_tokens, stop_reason, tool_counts"),
+                         [("interrupted-m1", 27, "end_turn", '{"Read":1}')])
+        self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (1, 27))
+
     def test_a_running_turn_is_left_alone(self):
         self._old_turn(1, 900, tokens=5)
         self._write(self._prompt(990), self._reply("m1", 5, 980, stop="end_turn"),

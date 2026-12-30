@@ -291,11 +291,11 @@ def handle_stop(conn: sqlite3.Connection, payload: dict, machine_id: str,
     git_branch = get_git_branch(cwd) if cwd else None
     transcript = payload.get("transcript_path", "")
     message = payload.get("message") or {}
-    calls, user_lines = [], None
+    calls, user_lines, prompts = [], None, None
     if transcript:
         try:
             path = Path(transcript)
-            calls, user_lines, finished = common.read_finished_transcript(path, now)
+            calls, user_lines, finished, prompts = common.read_finished_transcript(path, now)
             if finished:
                 # Extend attribution through the final reply, not the entire polling interval.
                 read_at = datetime.now(timezone.utc).isoformat()
@@ -309,7 +309,9 @@ def handle_stop(conn: sqlite3.Connection, payload: dict, machine_id: str,
         except Exception as exc:  # still record the turn; the server fills it in later
             hook_log("transcript read failed", level="warning", error=repr(exc),
                      transcript=transcript)
-    turn_id = derive_turn_id(payload, user_lines)
+    # A turn written off while it waited on the user keeps its row.
+    waiting = None if prompts is None else common.waiting_turn(conn, session_id, prompts)
+    turn_id = waiting[0] if waiting else derive_turn_id(payload, user_lines)
     model_id = common.ensure_model_row(conn, payload.get("model") or message.get("model"))
     usage = payload.get("usage") or message.get("usage") or {}
     stop_reason = payload.get("stop_reason") or message.get("stop_reason")
@@ -346,7 +348,8 @@ def handle_stop(conn: sqlite3.Connection, payload: dict, machine_id: str,
             NOT EXISTS (SELECT 1 FROM turns WHERE session_id = :session_id)
         )
         ON CONFLICT(session_id, turn_id) DO UPDATE SET
-            stop_reason           = COALESCE(excluded.stop_reason, stop_reason),
+            stop_reason           = COALESCE(excluded.stop_reason,
+                                             NULLIF(stop_reason, 'interrupted')),
             recorded_at           = excluded.recorded_at,
             input_tokens          = MAX(input_tokens, excluded.input_tokens),
             output_tokens         = MAX(output_tokens, excluded.output_tokens),

@@ -145,7 +145,7 @@ Every API call in a session's transcripts counts exactly once, toward the first 
 - all calls of a turn, not just the last one;
 - **subagents**, which have transcripts of their own;
 - calls by other models, for example a Sonnet subagent of an Opus session. Each model's share of a turn is stored and priced separately, so such a turn has one line per model under Recent Turns but still counts as one turn;
-- turns you interrupted. Their usage counts toward the next turn in the session. If none follows within an hour, they are recorded as a turn of their own.
+- turns you interrupted. Their usage counts toward the next turn in the session. If none follows within an hour, they are recorded as a turn of their own. A turn that is only waiting on you, at a permission prompt for example, looks the same; once it resumes, it is still one turn.
 
 History that a forked session copied from the original is not counted again.
 
