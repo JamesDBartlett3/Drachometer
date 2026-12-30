@@ -367,6 +367,7 @@ When configured, the hook deletes `turns` and `tool_calls` rows older than the r
 
 - **Sessions** are counted by when they started if the selected range includes purged hours. A session you resume after all its turns were purged counts again.
 - Usage purged by version 0.0.5 or earlier is gone; those versions saved no totals.
+- Totals are kept by UTC hour. In a time zone offset by 30 or 45 minutes, purged usage near midnight can show on the neighbouring day.
 
 Each machine applies its own retention window. In a mesh the totals are shared, so machines with different windows still show the same numbers. The environment variable takes precedence over `settings.json`. Leave the setting empty (or set it to `0`) to keep everything — a retention value of `0` is treated as disabled, never as a zero-day window (which would delete all existing records), matching the mesh oplog retention's `0 = disabled` convention.
 
