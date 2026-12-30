@@ -1018,7 +1018,7 @@ def _transcript_origin(path: Path) -> tuple[str | None, str | None]:
 
 
 def catch_up_with_transcripts(conn: sqlite3.Connection, machine_id: str, checked: dict,
-                              on_change=None) -> int:
+                              on_change=None, only: set | None = None) -> int:
     """Complete the usage of recorded sessions from their transcripts; returns
     the number of rows changed.
 
@@ -1026,6 +1026,7 @@ def catch_up_with_transcripts(conn: sqlite3.Connection, machine_id: str, checked
     that was interrupted for good, and turns recorded by older releases. Only
     transcripts changed since the last pass are read. ``checked`` remembers
     them between passes; ``on_change(conn, turn_ids)`` runs before each commit.
+    ``only`` limits the pass to those sessions.
     """
     now = time.time()
     last = float(get_meta(conn, TRANSCRIPTS_READ_KEY) or 0)
@@ -1037,7 +1038,8 @@ def catch_up_with_transcripts(conn: sqlite3.Connection, machine_id: str, checked
         " AND session_id NOT IN (SELECT session_id FROM turns)")}
     total, complete = 0, True
     for path in PROJECTS_DIR.glob("*/*.jsonl"):
-        if path.stem not in sessions and path.stem not in unstopped:
+        if (path.stem not in sessions and path.stem not in unstopped) \
+                or (only is not None and path.stem not in only):
             continue
         try:
             stats = [file.stat() for file in _transcript_files(path)]
@@ -1063,7 +1065,7 @@ def catch_up_with_transcripts(conn: sqlite3.Connection, machine_id: str, checked
             continue
         checked[path] = state
         total += len(changed)
-    if complete and (total or now - last > INTERRUPTED_AFTER):
+    if only is None and complete and (total or now - last > INTERRUPTED_AFTER):
         set_meta(conn, TRANSCRIPTS_READ_KEY, str(now))
         conn.commit()
     return total

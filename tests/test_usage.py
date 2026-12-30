@@ -369,6 +369,16 @@ class CatchUpTest(TranscriptTestCase):
         self.assertEqual(self._turns(), [("turn-2", 7)])
         self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (2, 12))
 
+    def test_old_turns_are_repaired_before_the_first_purge(self):
+        day = 24 * 3600
+        self._write(self._prompt(40 * day + 9), self._reply("m1", 5, 40 * day + 5),
+                    self._result(40 * day + 3),
+                    self._reply("m2", 7, 40 * day + 1, stop="end_turn"))
+        self._old_turn(3, 40 * day, tokens=7)  # only its last call
+        hook.purge_old_records(self.conn, 30)  # before the server ever read a transcript
+        self.assertEqual(self._turns(), [])
+        self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (1, 12))
+
     def test_purge_watermark_filters_calls_by_utc_time(self):
         for watermark in ("2026-01-01T09:", "2026-01-01T09:00:00+00:00"):
             with self.subTest(watermark=watermark):

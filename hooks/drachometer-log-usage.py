@@ -110,6 +110,24 @@ def get_retention_days() -> int | None:
     return None
 
 
+def repair_before_purge(conn: sqlite3.Connection, cutoff: str) -> None:
+    """Right after an upgrade, old turns may still hold only part of their usage.
+    Complete the expiring ones from their transcripts before they become totals;
+    the dashboard server may not have had its first pass yet."""
+    expiring = {row[0] for row in conn.execute(
+        "SELECT session_id FROM turns WHERE recorded_at < ?1 UNION "
+        "SELECT session_id FROM tool_calls WHERE recorded_at < ?1", (cutoff,))}
+    if not expiring:
+        return
+
+    def replicate(conn, turn_ids):
+        if mesh_is_enabled():
+            mesh.emit_turns(conn, turn_ids, late=True)
+
+    common.catch_up_with_transcripts(
+        conn, common.get_meta(conn, common.LOCAL_MACHINE_KEY), {}, replicate, only=expiring)
+
+
 def purge_old_records(conn: sqlite3.Connection, retention_days: int) -> None:
     if retention_days <= 0:
         # Guard, not just parse: a 0-day cutoff is "everything recorded
@@ -122,6 +140,8 @@ def purge_old_records(conn: sqlite3.Connection, retention_days: int) -> None:
     except OverflowError:
         return  # further back than dates go, so nothing is that old
     cutoff = common.hour_of(oldest.isoformat()) + ":"
+    if common.get_meta(conn, common.TRANSCRIPTS_READ_KEY) is None:
+        repair_before_purge(conn, cutoff)
     if conn.execute("SELECT 1 FROM turns WHERE recorded_at < ? LIMIT 1", (cutoff,)).fetchone():
         common.save_totals_before_purge(conn, cutoff)
     conn.execute("DELETE FROM tool_calls WHERE recorded_at < ?", (cutoff,))
