@@ -345,6 +345,17 @@ class CatchUpTest(TranscriptTestCase):
                          [("interrupted-m1", 27, "end_turn", '{"Read":1}')])
         self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (1, 27))
 
+    def test_a_resumed_turn_stopped_by_hand_is_still_one_turn(self):
+        self._old_turn(1, 20000, tokens=5)
+        self._write(self._prompt(20100), self._reply("m0", 5, 20050, stop="end_turn"),
+                    self._prompt(9000), self._reply("m1", 7, 8900))
+        self._catch_up()  # written off while it waited
+        stopped = {"type": "user", "timestamp": self._time(7000), "message": {
+            "content": [{"type": "text", "text": "[Request interrupted by user]"}]}}
+        self._write(self._result(7200), self._reply("m2", 9, 7100), stopped)
+        self._catch_up()
+        self.assertEqual(self._turns(), [("turn-1", 5), ("interrupted-m1", 16)])
+
     def test_a_waiting_turn_that_moves_on_leaves_its_old_hour(self):
         self.conn.execute(
             "INSERT INTO turns (session_id, turn_id, recorded_at, machine_id)"

@@ -731,6 +731,17 @@ def _transcript_files(path: Path) -> list[Path]:
     return [path, *sorted((path.with_suffix("") / "subagents").rglob("*.jsonl"))]
 
 
+def _says_something(entry: dict) -> bool:
+    """Whether a user line asks for something, rather than handing back a tool
+    result or noting that the reply was stopped."""
+    content = (entry.get("message") or {}).get("content")
+    if isinstance(content, str):
+        content = [{"type": "text", "text": content}]
+    return any(isinstance(block, dict) and block.get("type") != "tool_result"
+               and not str(block.get("text", "")).startswith("[Request interrupted")
+               for block in content or [])
+
+
 def _read_transcript_file(path: Path, subagent: bool, calls: dict[str, ApiCall],
                           until: str, prompts: list[str]) -> tuple[int, bool]:
     user_lines, finished = 0, False
@@ -750,12 +761,8 @@ def _read_transcript_file(path: Path, subagent: bool, calls: dict[str, ApiCall],
                     break  # queued for the next turn
                 user_lines += 1
                 finished = False
-                content = (entry.get("message") or {}).get("content")
                 if not (subagent or entry.get("isSidechain") or entry.get("isMeta")
-                        or entry.get("isCompactSummary")) and (
-                        isinstance(content, str) or any(
-                            isinstance(b, dict) and b.get("type") != "tool_result"
-                            for b in content or [])):
+                        or entry.get("isCompactSummary")) and _says_something(entry):
                     prompts.append(at)
                 continue
             message = entry.get("message")
