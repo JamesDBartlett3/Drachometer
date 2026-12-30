@@ -580,15 +580,14 @@ def store_totals_row(conn: sqlite3.Connection, row: tuple) -> bool:
 
 
 def refresh_hourly_totals(conn: sqlite3.Connection, machine_id: str,
-                          hours: set[str] | None = None, force: bool = False,
-                          stand_in: bool = False) -> int:
+                          hours: set[str] | None = None, stand_in: bool = False) -> int:
     """Recompute ``machine_id``'s totals from its turns; returns rows changed.
 
     An hour that has fewer turns than its stored total, or as many turns and
     fewer tokens, was purged (or its turns have not arrived yet), so the total is
-    kept. ``force`` overrides that when
-    a turn is known to have moved out of the hour. ``stand_in`` is for another
-    machine's turns: it only fills hours that have no total at all.
+    kept; a turn that moves to another hour is taken out first, by uncount_turn.
+    ``stand_in`` is for another machine's turns: it only fills hours that have no
+    total at all.
     """
     where, params = "t.machine_id = ?", [machine_id]
     if hours is not None:
@@ -629,7 +628,7 @@ def refresh_hourly_totals(conn: sqlite3.Connection, machine_id: str,
     for hour in sorted(live if hours is None else hours):
         new, old = live.get(hour, {}), stored.get(hour, {})
         fewer = size(new) < size(old)
-        if (stand_in and old) or (fewer and not force):
+        if (stand_in and old) or fewer:
             continue
         for key in sorted(new.keys() | old.keys()):
             total = new.get(key)
@@ -639,6 +638,36 @@ def refresh_hourly_totals(conn: sqlite3.Connection, machine_id: str,
                 next_rev += 0 if stand_in else 1
                 changed += 1
     return changed
+
+
+def uncount_turn(conn: sqlite3.Connection, machine_id: str, session_id: str,
+                 turn_id: str) -> None:
+    """Take a turn that is about to move to another hour out of its hour's
+    totals. Subtracted rather than recounted from the turns there, because a
+    total may cover turns that are not in this database."""
+    if is_synthetic_session(session_id):
+        return  # never counted
+    rev = 1 + (conn.execute(
+        "SELECT MAX(rev) FROM usage_hourly WHERE machine_id = ?", (machine_id,)).fetchone()[0] or 0)
+    rows = conn.execute(
+        """SELECT t.recorded_at, COALESCE(m.model_key, t.model, ''), COALESCE(t.cwd, ''),
+                  COALESCE(t.git_branch, ''), t.tool_counts, instr(t.turn_id, '#') = 0,
+                  t.session_start, t.input_tokens, t.output_tokens, t.cache_read_tokens,
+                  t.cache_creation_tokens
+           FROM turns t LEFT JOIN models m ON m.id = t.model_id
+           WHERE t.session_id = ?1
+             AND (t.turn_id = ?2 OR substr(t.turn_id, 1, length(?2) + 1) = ?2 || '#')""",
+        (session_id, turn_id)).fetchall()
+    for recorded_at, model, cwd, branch, tools, *counts in rows:
+        key = (machine_id, hour_of(recorded_at), model, cwd, branch)
+        held = conn.execute(
+            f"SELECT {', '.join(_TOTAL_VALUES)} FROM usage_hourly WHERE machine_id = ?"
+            " AND hour = ? AND model_key = ? AND cwd = ? AND git_branch = ?", key).fetchone()
+        if held:
+            left = [max(0, have - (gone or 0)) for have, gone in zip(held, counts)]
+            used = Counter(decode_tool_counts(held[-1])) - Counter(decode_tool_counts(tools))
+            store_totals_row(conn, (*key, *left, encode_tool_counts(used), rev))
+            rev += 1
 
 
 def merge_own_totals(conn: sqlite3.Connection, machine_id: str, rows: list[tuple],
@@ -784,8 +813,9 @@ def _read_transcript_file(path: Path, subagent: bool, calls: dict[str, ApiCall],
     return user_lines, finished
 
 
-def read_transcript(path: Path, until: str = "9999") -> Transcript:
-    """Every API call of a session, oldest first, including its subagents'."""
+def read_transcript(path: Path, until: str = "9999", strict: bool = False) -> Transcript:
+    """Every API call of a session, oldest first, including its subagents'. A
+    subagent transcript that cannot be read is skipped unless ``strict``."""
     calls: dict[str, ApiCall] = {}
     prompts: list[str] = []
     main, *subagents = _transcript_files(path)
@@ -793,7 +823,8 @@ def read_transcript(path: Path, until: str = "9999") -> Transcript:
         try:
             _read_transcript_file(file, True, calls, until, prompts)
         except OSError:
-            continue
+            if strict:
+                raise
     user_lines, finished = _read_transcript_file(main, False, calls, until, prompts)
     return Transcript(sorted(calls.values(), key=lambda call: call.at), user_lines, finished,
                       prompts)
@@ -849,16 +880,17 @@ def own_calls(conn: sqlite3.Connection, session_id: str, path: Path,
 
 
 def waiting_turn(conn: sqlite3.Connection, session_id: str,
-                 prompts: list[str]) -> tuple[str, str] | None:
-    """(turn_id, recorded_at) of the session's last turn, if it was written off
-    as interrupted and nothing new has been said since: it was only waiting, on
-    a permission prompt for example, and is still the current turn."""
+                 prompts: list[str]) -> tuple[str, str, str | None] | None:
+    """(turn_id, recorded_at, stop_reason) of the session's last turn, if it was
+    once written off as interrupted and nothing new has been said since: it was
+    only waiting, on a permission prompt for example, and is still the current
+    turn, also after a Stop has completed it."""
     row = conn.execute(
         "SELECT turn_id, recorded_at, stop_reason FROM turns WHERE session_id = ?"
         " AND instr(turn_id, '#') = 0 ORDER BY recorded_at DESC, id DESC LIMIT 1",
         (session_id,)).fetchone()
-    if row and row[2] == "interrupted" and not any(at > row[1] for at in prompts):
-        return row[0], row[1]
+    if row and row[0].startswith("interrupted-") and not any(at > row[1] for at in prompts):
+        return tuple(row)
     return None
 
 
@@ -917,15 +949,14 @@ def update_session_usage(conn: sqlite3.Connection, machine_id: str, session_id: 
     abandoned = datetime.fromtimestamp(time.time() - INTERRUPTED_AFTER, timezone.utc).isoformat()
     # What the new turn takes from the one before it; a first turn has none.
     previous = turns[-1] if turns else (None, None, None, machine_id, None, *origin)
-    left_hour = None  # one a carried-on turn moved out of
+    left = set()  # the hour a carried-on turn moved out of
     if record_interrupted and unclaimed and unclaimed[-1].at < abandoned \
             and previous[3] == machine_id:
         waiting = None if prompts is None else waiting_turn(conn, session_id, prompts)
-        if waiting:
+        if waiting and waiting[2] == "interrupted":  # a completed one is left as it is
+            left = {hour_of(waiting[1])}
             by_turn.setdefault(len(turns) - 1, []).extend(unclaimed)
             turns[-1] = _extend_interrupted_turn(conn, session_id, previous, unclaimed)
-            if hour_of(waiting[1]) != hour_of(turns[-1][2]):
-                left_hour = hour_of(waiting[1])
         else:
             by_turn[len(turns)] = unclaimed
             turns.append(_insert_interrupted_turn(conn, session_id, previous, unclaimed))
@@ -971,9 +1002,7 @@ def update_session_usage(conn: sqlite3.Connection, machine_id: str, session_id: 
                        cache_creation_tokens = excluded.cache_creation_tokens""", row)
             changed[conn.execute("SELECT id FROM turns WHERE session_id = ? AND turn_id = ?",
                                  row[:2]).fetchone()[0]] = recorded_at
-    if left_hour:  # first: without force, an hour with fewer turns is left as it was
-        refresh_hourly_totals(conn, machine_id, {left_hour}, force=True)
-    _refresh_hours(conn, machine_id, {hour_of(at) for at in changed.values()})
+    _refresh_hours(conn, machine_id, left | {hour_of(at) for at in changed.values()})
     return list(changed)
 
 
@@ -997,6 +1026,8 @@ def _extend_interrupted_turn(conn: sqlite3.Connection, session_id: str, turn: tu
                              calls: list[ApiCall]) -> tuple:
     """Move an interrupted turn on to cover what it did after being recorded."""
     at = _last_activity(conn, session_id, calls)
+    if hour_of(at) != hour_of(turn[2]):
+        uncount_turn(conn, turn[3], session_id, turn[1])
     conn.execute("UPDATE turns SET recorded_at = ? WHERE id = ?", (at, turn[0]))
     _attach_tool_calls(conn, session_id, turn[0])
     return (*turn[:2], at, *turn[3:])
@@ -1037,7 +1068,8 @@ def catch_up_with_transcripts(conn: sqlite3.Connection, machine_id: str, checked
     that was interrupted for good, and turns recorded by older releases. Only
     transcripts changed since the last pass are read. ``checked`` remembers
     them between passes; ``on_change(conn, turn_ids)`` runs before each commit.
-    ``only`` limits the pass to those sessions.
+    ``only`` limits the pass to those sessions, and then a failure is raised
+    instead of skipped: the caller is about to delete their turns.
     """
     now = time.time()
     last = float(get_meta(conn, TRANSCRIPTS_READ_KEY) or 0)
@@ -1059,7 +1091,7 @@ def catch_up_with_transcripts(conn: sqlite3.Connection, machine_id: str, checked
             state = (sum(s.st_size for s in stats), idle)
             if modified < last - 2 * INTERRUPTED_AFTER or checked.get(path) == state:
                 continue
-            transcript = read_transcript(path)
+            transcript = read_transcript(path, strict=only is not None)
             calls = own_calls(conn, path.stem, path, transcript.calls)
             # A first turn may simply still be running, so wait for silence.
             first = path.stem in unstopped
@@ -1072,6 +1104,8 @@ def catch_up_with_transcripts(conn: sqlite3.Connection, machine_id: str, checked
             conn.commit()
         except (OSError, sqlite3.Error):
             conn.rollback()
+            if only is not None:
+                raise
             complete = False
             continue
         checked[path] = state

@@ -345,6 +345,10 @@ def handle_stop(conn: sqlite3.Connection, payload: dict, machine_id: str,
         "SELECT recorded_at FROM turns WHERE session_id = ? AND turn_id = ?",
         (session_id, turn_id),
     ).fetchone()
+    hour = common.hour_of(now)
+    left = common.hour_of(previous[0]) if previous else hour
+    if left != hour:
+        common.uncount_turn(conn, machine_id, session_id, turn_id)
     turn = {
         "session_id":            session_id,
         "turn_id":               turn_id,
@@ -398,10 +402,7 @@ def handle_stop(conn: sqlite3.Connection, payload: dict, machine_id: str,
     common.update_tool_counts(conn, turn_pk)
     changed = common.update_session_usage(conn, machine_id, session_id, calls, latest_only=True)
 
-    hour = common.hour_of(now)
-    common.refresh_hourly_totals(conn, machine_id, {hour})
-    if previous and common.hour_of(previous[0]) != hour:
-        common.refresh_hourly_totals(conn, machine_id, {common.hour_of(previous[0])}, force=True)
+    common.refresh_hourly_totals(conn, machine_id, {hour, left})
 
     if replicate:
         try:

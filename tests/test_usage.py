@@ -340,6 +340,7 @@ class CatchUpTest(TranscriptTestCase):
         self.assertEqual(self._turns(), [("interrupted-m1", 16)])
         self._write(self._result(5), self._reply("m3", 11, 1, stop="end_turn"))
         self._stop()
+        self._stop()  # Stop can fire again for the same turn
         self._catch_up()
         self.assertEqual(self._turns("turn_id, output_tokens, stop_reason, tool_counts"),
                          [("interrupted-m1", 27, "end_turn", '{"Read":1}')])
@@ -371,6 +372,24 @@ class CatchUpTest(TranscriptTestCase):
             common.update_session_usage(self.conn, self.me, "s", calls,
                                         record_interrupted=True, prompts=[])
         self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (2, 77))
+
+    def test_moving_a_turn_keeps_what_its_hour_counted_besides(self):
+        calls = [common.ApiCall("m1", "2026-01-01T09:30:00+00:00", OPUS, (0, 70, 0, 0), None, False)]
+        self.conn.execute(
+            "INSERT INTO turns (session_id, turn_id, recorded_at, machine_id)"
+            " VALUES ('s', 'turn-1', '2026-01-01T08:00:00+00:00', ?)", (self.me,))
+        common.update_session_usage(self.conn, self.me, "s", calls,
+                                    record_interrupted=True, prompts=[])
+        # as recovered from a peer: the hour also held a turn this database lost
+        self.conn.execute("UPDATE usage_hourly SET turns = 2, output_tokens = 170"
+                          " WHERE hour = '2026-01-01T09'")
+        calls.append(common.ApiCall("m2", "2026-01-01T11:00:00+00:00", OPUS, (0, 1, 0, 0),
+                                    None, False))
+        common.update_session_usage(self.conn, self.me, "s", calls,
+                                    record_interrupted=True, prompts=[])
+        self.assertEqual(self.conn.execute(
+            "SELECT SUM(turns), SUM(output_tokens) FROM usage_hourly"
+            " WHERE hour >= '2026-01-01T09' AND hour < '2026-01-02'").fetchone(), (2, 171))
 
     def test_a_running_turn_is_left_alone(self):
         self._old_turn(1, 900, tokens=5)
@@ -406,6 +425,35 @@ class CatchUpTest(TranscriptTestCase):
         hook.purge_old_records(self.conn, 30)  # before the server ever read a transcript
         self.assertEqual(self._turns(), [])
         self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (1, 12))
+
+    def test_nothing_is_purged_if_the_repair_fails(self):
+        day = 24 * 3600
+        self._write(self._prompt(40 * day + 9),
+                    self._reply("m1", 12, 40 * day + 1, stop="end_turn"))
+        self._old_turn(1, 40 * day, tokens=7)
+
+        def unreadable(*args, **kwargs):
+            raise OSError("locked by another program")
+
+        real = common.read_transcript
+        self.addCleanup(setattr, common, "read_transcript", real)
+        common.read_transcript = unreadable
+        with self.assertRaises(OSError):  # the hook logs this and carries on
+            hook.purge_old_records(self.conn, 30)
+        self.assertEqual(self._turns(), [("turn-1", 7)])
+        common.read_transcript = real
+        hook.purge_old_records(self.conn, 30)
+        self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (1, 12))
+
+    def test_nothing_is_purged_if_a_subagent_transcript_cannot_be_read(self):
+        day = 24 * 3600
+        self._write(self._prompt(40 * day + 9),
+                    self._reply("m1", 12, 40 * day + 1, stop="end_turn"))
+        (self.project / "s" / "subagents" / "agent-x.jsonl").mkdir(parents=True)
+        self._old_turn(1, 40 * day, tokens=7)
+        with self.assertRaises(OSError):
+            hook.purge_old_records(self.conn, 30)
+        self.assertEqual(self._turns(), [("turn-1", 7)])
 
     def test_nothing_can_be_added_between_totalling_and_purging(self):
         self._old_turn(1, 40 * 24 * 3600)
