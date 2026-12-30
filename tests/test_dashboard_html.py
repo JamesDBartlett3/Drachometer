@@ -176,6 +176,12 @@ class UsageQueryTest(unittest.TestCase):
         self._turn("a", "s2", "2026-01-01T08:30:00+00:00")
         self.assertEqual(self._usage("SUM(turns), MAX(is_total)"), [(2, 0)])
 
+    def test_a_total_that_counted_more_tokens_wins_a_tie_on_turns(self):
+        self._turn("a", "s", "2026-01-01T08:00:00+00:00", tokens=100)
+        common.refresh_hourly_totals(self.conn, "a")
+        self.conn.execute("UPDATE turns SET input_tokens = 10")
+        self.assertEqual(self._usage("turns, input_tokens, is_total"), [(1, 100, 1)])
+
     def test_machines_do_not_hide_each_other(self):
         for machine in ("a", "b"):
             self._turn(machine, f"s-{machine}", "2026-01-01T08:00:00+00:00")
