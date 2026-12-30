@@ -1091,7 +1091,9 @@ def catch_up_with_transcripts(conn: sqlite3.Connection, machine_id: str, checked
             state = (sum(s.st_size for s in stats), idle)
             if modified < last - 2 * INTERRUPTED_AFTER or checked.get(path) == state:
                 continue
-            transcript = read_transcript(path, strict=only is not None)
+            # The first full pass says old turns are complete, so it may not skip
+            # anything either.
+            transcript = read_transcript(path, strict=only is not None or not last)
             calls = own_calls(conn, path.stem, path, transcript.calls)
             # A first turn may simply still be running, so wait for silence.
             first = path.stem in unstopped

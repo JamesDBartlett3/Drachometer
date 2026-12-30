@@ -183,6 +183,24 @@ class StopUsageTest(TranscriptTestCase):
         self.assertEqual(times["turn-2"], self._time(20).replace("Z", "+00:00"))
         self.assertEqual(times[f"turn-2#{SONNET}"], times["turn-2"])
 
+    def test_a_stop_reads_and_moves_a_turn_under_one_write_lock(self):
+        other = sqlite3.connect(self.tmp / "usage.db", timeout=0)
+        self.addCleanup(other.close)
+        real = common.waiting_turn
+        self.addCleanup(setattr, common, "waiting_turn", real)
+        looked = []
+
+        def look_while_another_writes(*args):
+            with self.assertRaises(sqlite3.OperationalError):
+                other.execute("UPDATE mesh_meta SET value = value")
+            looked.append(True)
+            return real(*args)
+
+        common.waiting_turn = look_while_another_writes
+        self._write(self._prompt(9), self._reply("m1", 5, 8, stop="end_turn"))
+        self._stop()
+        self.assertTrue(looked)
+
     def test_an_unreadable_transcript_still_records_the_turn(self):
         self._stop(session="gone")
         self.assertEqual(self._turns("session_id, output_tokens"), [("gone", 0)])
@@ -397,6 +415,13 @@ class CatchUpTest(TranscriptTestCase):
                     self._prompt(800), self._reply("m2", 70, 700))
         self._catch_up()
         self.assertEqual(self._turns(), [("turn-1", 5)])
+
+    def test_an_unreadable_subagent_leaves_the_first_pass_open(self):
+        self._old_turn(1, 500)
+        self._write(self._prompt(900), self._reply("m1", 5, 800, stop="end_turn"))
+        (self.project / "s" / "subagents" / "agent-x.jsonl").mkdir(parents=True)
+        self._catch_up()
+        self.assertIsNone(common.get_meta(self.conn, common.TRANSCRIPTS_READ_KEY))
 
     def test_usage_never_shrinks(self):
         self._old_turn(1, 500, tokens=1000)

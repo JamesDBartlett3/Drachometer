@@ -333,6 +333,10 @@ def handle_stop(conn: sqlite3.Connection, payload: dict, machine_id: str,
         except Exception as exc:  # still record the turn; the server fills it in later
             hook_log("transcript read failed", level="warning", error=repr(exc),
                      transcript=transcript)
+    # One write transaction from here: another session's Stop must not change the
+    # totals between this one reading them and writing them.
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
     # A turn written off while it waited on the user keeps its row.
     waiting = None if prompts is None else common.waiting_turn(conn, session_id, prompts)
     turn_id = waiting[0] if waiting else derive_turn_id(payload, user_lines)
