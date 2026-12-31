@@ -110,6 +110,24 @@ def get_retention_days() -> int | None:
     return None
 
 
+def repair_before_purge(conn: sqlite3.Connection, cutoff: str) -> None:
+    """Right after an upgrade, old turns may still hold only part of their usage.
+    Complete the expiring ones from their transcripts before they become totals;
+    the dashboard server may not have had its first pass yet."""
+    expiring = {row[0] for row in conn.execute(
+        "SELECT session_id FROM turns WHERE recorded_at < ?1 UNION "
+        "SELECT session_id FROM tool_calls WHERE recorded_at < ?1", (cutoff,))}
+    if not expiring:
+        return
+
+    def replicate(conn, turn_ids):
+        if mesh_is_enabled():
+            mesh.emit_turns(conn, turn_ids, late=True)
+
+    common.catch_up_with_transcripts(
+        conn, common.get_meta(conn, common.LOCAL_MACHINE_KEY), {}, replicate, only=expiring)
+
+
 def purge_old_records(conn: sqlite3.Connection, retention_days: int) -> None:
     if retention_days <= 0:
         # Guard, not just parse: a 0-day cutoff is "everything recorded
@@ -122,6 +140,12 @@ def purge_old_records(conn: sqlite3.Connection, retention_days: int) -> None:
     except OverflowError:
         return  # further back than dates go, so nothing is that old
     cutoff = common.hour_of(oldest.isoformat()) + ":"
+    if common.get_meta(conn, common.TRANSCRIPTS_READ_KEY) is None:
+        repair_before_purge(conn, cutoff)
+    # One transaction from totalling to deleting, so a turn the mesh daemon adds
+    # in between cannot be deleted without having been counted.
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
     if conn.execute("SELECT 1 FROM turns WHERE recorded_at < ? LIMIT 1", (cutoff,)).fetchone():
         common.save_totals_before_purge(conn, cutoff)
     conn.execute("DELETE FROM tool_calls WHERE recorded_at < ?", (cutoff,))
@@ -291,11 +315,11 @@ def handle_stop(conn: sqlite3.Connection, payload: dict, machine_id: str,
     git_branch = get_git_branch(cwd) if cwd else None
     transcript = payload.get("transcript_path", "")
     message = payload.get("message") or {}
-    calls, user_lines = [], None
+    calls, user_lines, prompts = [], None, None
     if transcript:
         try:
             path = Path(transcript)
-            calls, user_lines, finished = common.read_finished_transcript(path, now)
+            calls, user_lines, finished, prompts = common.read_finished_transcript(path, now)
             if finished:
                 # Extend attribution through the final reply, not the entire polling interval.
                 read_at = datetime.now(timezone.utc).isoformat()
@@ -309,7 +333,13 @@ def handle_stop(conn: sqlite3.Connection, payload: dict, machine_id: str,
         except Exception as exc:  # still record the turn; the server fills it in later
             hook_log("transcript read failed", level="warning", error=repr(exc),
                      transcript=transcript)
-    turn_id = derive_turn_id(payload, user_lines)
+    # One write transaction from here: another session's Stop must not change the
+    # totals between this one reading them and writing them.
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    # A turn written off while it waited on the user keeps its row.
+    waiting = None if prompts is None else common.waiting_turn(conn, session_id, calls, prompts)
+    turn_id = waiting[0] if waiting else derive_turn_id(payload, user_lines)
     model_id = common.ensure_model_row(conn, payload.get("model") or message.get("model"))
     usage = payload.get("usage") or message.get("usage") or {}
     stop_reason = payload.get("stop_reason") or message.get("stop_reason")
@@ -319,6 +349,10 @@ def handle_stop(conn: sqlite3.Connection, payload: dict, machine_id: str,
         "SELECT recorded_at FROM turns WHERE session_id = ? AND turn_id = ?",
         (session_id, turn_id),
     ).fetchone()
+    hour = common.hour_of(now)
+    left = common.hour_of(previous[0]) if previous else hour
+    if left != hour:
+        common.uncount_turn(conn, machine_id, session_id, turn_id)
     turn = {
         "session_id":            session_id,
         "turn_id":               turn_id,
@@ -346,7 +380,8 @@ def handle_stop(conn: sqlite3.Connection, payload: dict, machine_id: str,
             NOT EXISTS (SELECT 1 FROM turns WHERE session_id = :session_id)
         )
         ON CONFLICT(session_id, turn_id) DO UPDATE SET
-            stop_reason           = COALESCE(excluded.stop_reason, stop_reason),
+            stop_reason           = COALESCE(excluded.stop_reason,
+                                             NULLIF(stop_reason, 'interrupted')),
             recorded_at           = excluded.recorded_at,
             input_tokens          = MAX(input_tokens, excluded.input_tokens),
             output_tokens         = MAX(output_tokens, excluded.output_tokens),
@@ -371,10 +406,7 @@ def handle_stop(conn: sqlite3.Connection, payload: dict, machine_id: str,
     common.update_tool_counts(conn, turn_pk)
     changed = common.update_session_usage(conn, machine_id, session_id, calls, latest_only=True)
 
-    hour = common.hour_of(now)
-    common.refresh_hourly_totals(conn, machine_id, {hour})
-    if previous and common.hour_of(previous[0]) != hour:
-        common.refresh_hourly_totals(conn, machine_id, {common.hour_of(previous[0])}, force=True)
+    common.refresh_hourly_totals(conn, machine_id, {hour, left})
 
     if replicate:
         try:

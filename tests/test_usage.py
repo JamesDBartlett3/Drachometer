@@ -3,6 +3,7 @@
 
 import json
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -182,6 +183,24 @@ class StopUsageTest(TranscriptTestCase):
         self.assertEqual(times["turn-2"], self._time(20).replace("Z", "+00:00"))
         self.assertEqual(times[f"turn-2#{SONNET}"], times["turn-2"])
 
+    def test_a_stop_reads_and_moves_a_turn_under_one_write_lock(self):
+        other = sqlite3.connect(self.tmp / "usage.db", timeout=0)
+        self.addCleanup(other.close)
+        real = common.waiting_turn
+        self.addCleanup(setattr, common, "waiting_turn", real)
+        looked = []
+
+        def look_while_another_writes(*args):
+            with self.assertRaises(sqlite3.OperationalError):
+                other.execute("UPDATE mesh_meta SET value = value")
+            looked.append(True)
+            return real(*args)
+
+        common.waiting_turn = look_while_another_writes
+        self._write(self._prompt(9), self._reply("m1", 5, 8, stop="end_turn"))
+        self._stop()
+        self.assertTrue(looked)
+
     def test_an_unreadable_transcript_still_records_the_turn(self):
         self._stop(session="gone")
         self.assertEqual(self._turns("session_id, output_tokens"), [("gone", 0)])
@@ -325,12 +344,97 @@ class CatchUpTest(TranscriptTestCase):
         self.assertEqual(total(self.conn, "SUM(turns), SUM(session_starts), SUM(output_tokens)"),
                          (1, 1, 70))
 
+    def test_a_turn_that_waited_on_the_user_is_still_one_turn(self):
+        path = self._write(self._prompt(8000), self._reply("m1", 7, 7000))
+        self.conn.execute(
+            "INSERT INTO tool_calls (session_id, turn_id, recorded_at, tool_name)"
+            " VALUES ('s', 'turn-1', ?, 'Read')", (self._time(6990).replace("Z", "+00:00"),))
+        self.conn.commit()
+        quiet = time.time() - 1.5 * common.INTERRUPTED_AFTER
+        os.utime(path, (quiet, quiet))
+        self.assertEqual(self._catch_up(), 1)  # looks interrupted
+        self._write(self._result(5000), self._reply("m2", 9, 4000))  # answered, waits again
+        self._catch_up()
+        self.assertEqual(self._turns(), [("interrupted-m1", 16)])
+        self._write(self._result(5), self._reply("m3", 11, 1, stop="end_turn"))
+        self._stop()
+        self._stop()  # Stop can fire again for the same turn
+        self._catch_up()
+        self.assertEqual(self._turns("turn_id, output_tokens, stop_reason, tool_counts"),
+                         [("interrupted-m1", 27, "end_turn", '{"Read":1}')])
+        self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (1, 27))
+
+    def test_a_resumed_turn_stopped_by_hand_is_still_one_turn(self):
+        self._old_turn(1, 20000, tokens=5)
+        self._write(self._prompt(20100), self._reply("m0", 5, 20050, stop="end_turn"),
+                    self._prompt(9000), self._reply("m1", 7, 8900))
+        self._catch_up()  # written off while it waited
+        stopped = {"type": "user", "timestamp": self._time(7000), "message": {
+            "content": [{"type": "text", "text": "[Request interrupted by user]"}]}}
+        self._write(self._result(7200), self._reply("m2", 9, 7100), stopped)
+        self._catch_up()
+        self.assertEqual(self._turns(), [("turn-1", 5), ("interrupted-m1", 16)])
+
+    def test_a_prompt_queued_behind_a_resumed_turn_starts_its_own(self):
+        self._old_turn(1, 20000, tokens=5)
+        self._write(self._prompt(20100), self._reply("m0", 5, 20050, stop="end_turn"),
+                    self._prompt(9000), self._reply("m1", 7, 8900))
+        self._catch_up()  # written off while it waited
+        self._write(self._result(9), self._reply("m2", 9, 5, stop="end_turn"))
+        self._stop(ago=5)  # recorded at its final reply
+        # queued while that reply was still being written, so stamped no later
+        self._write(self._prompt(6), self._reply("m3", 1, 1, stop="end_turn"))
+        self._stop()
+        self.assertEqual(self._turns(),
+                         [("turn-1", 5), ("interrupted-m1", 16), ("turn-4", 1)])
+
+    def test_a_waiting_turn_that_moves_on_leaves_its_old_hour(self):
+        self.conn.execute(
+            "INSERT INTO turns (session_id, turn_id, recorded_at, machine_id)"
+            " VALUES ('s', 'turn-1', '2026-01-01T09:10:00+00:00', ?)", (self.me,))
+
+        def call(message_id, clock, output):
+            return common.ApiCall(message_id, f"2026-01-01T{clock}:00+00:00", OPUS,
+                                  (0, output, 0, 0), None, False)
+
+        for calls in ([call("m1", "09:05", 5), call("m2", "09:30", 70)],
+                      # turn-1 grows too, so the old hour is recounted in the same pass
+                      [call("m1", "09:05", 6), call("m2", "09:30", 70), call("m3", "11:00", 1)]):
+            common.update_session_usage(self.conn, self.me, "s", calls,
+                                        record_interrupted=True, prompts=[])
+        self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (2, 77))
+
+    def test_moving_a_turn_keeps_what_its_hour_counted_besides(self):
+        calls = [common.ApiCall("m1", "2026-01-01T09:30:00+00:00", OPUS, (0, 70, 0, 0), None, False)]
+        self.conn.execute(
+            "INSERT INTO turns (session_id, turn_id, recorded_at, machine_id)"
+            " VALUES ('s', 'turn-1', '2026-01-01T08:00:00+00:00', ?)", (self.me,))
+        common.update_session_usage(self.conn, self.me, "s", calls,
+                                    record_interrupted=True, prompts=[])
+        # as recovered from a peer: the hour also held a turn this database lost
+        self.conn.execute("UPDATE usage_hourly SET turns = 2, output_tokens = 170"
+                          " WHERE hour = '2026-01-01T09'")
+        calls.append(common.ApiCall("m2", "2026-01-01T11:00:00+00:00", OPUS, (0, 1, 0, 0),
+                                    None, False))
+        common.update_session_usage(self.conn, self.me, "s", calls,
+                                    record_interrupted=True, prompts=[])
+        self.assertEqual(self.conn.execute(
+            "SELECT SUM(turns), SUM(output_tokens) FROM usage_hourly"
+            " WHERE hour >= '2026-01-01T09' AND hour < '2026-01-02'").fetchone(), (2, 171))
+
     def test_a_running_turn_is_left_alone(self):
         self._old_turn(1, 900, tokens=5)
         self._write(self._prompt(990), self._reply("m1", 5, 980, stop="end_turn"),
                     self._prompt(800), self._reply("m2", 70, 700))
         self._catch_up()
         self.assertEqual(self._turns(), [("turn-1", 5)])
+
+    def test_an_unreadable_subagent_leaves_the_first_pass_open(self):
+        self._old_turn(1, 500)
+        self._write(self._prompt(900), self._reply("m1", 5, 800, stop="end_turn"))
+        (self.project / "s" / "subagents" / "agent-x.jsonl").mkdir(parents=True)
+        self._catch_up()
+        self.assertIsNone(common.get_meta(self.conn, common.TRANSCRIPTS_READ_KEY))
 
     def test_usage_never_shrinks(self):
         self._old_turn(1, 500, tokens=1000)
@@ -349,6 +453,61 @@ class CatchUpTest(TranscriptTestCase):
         self.assertEqual(self._catch_up(), 0)
         self.assertEqual(self._turns(), [("turn-2", 7)])
         self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (2, 12))
+
+    def test_old_turns_are_repaired_before_the_first_purge(self):
+        day = 24 * 3600
+        self._write(self._prompt(40 * day + 9), self._reply("m1", 5, 40 * day + 5),
+                    self._result(40 * day + 3),
+                    self._reply("m2", 7, 40 * day + 1, stop="end_turn"))
+        self._old_turn(3, 40 * day, tokens=7)  # only its last call
+        hook.purge_old_records(self.conn, 30)  # before the server ever read a transcript
+        self.assertEqual(self._turns(), [])
+        self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (1, 12))
+
+    def test_nothing_is_purged_if_the_repair_fails(self):
+        day = 24 * 3600
+        self._write(self._prompt(40 * day + 9),
+                    self._reply("m1", 12, 40 * day + 1, stop="end_turn"))
+        self._old_turn(1, 40 * day, tokens=7)
+
+        def unreadable(*args, **kwargs):
+            raise OSError("locked by another program")
+
+        real = common.read_transcript
+        self.addCleanup(setattr, common, "read_transcript", real)
+        common.read_transcript = unreadable
+        with self.assertRaises(OSError):  # the hook logs this and carries on
+            hook.purge_old_records(self.conn, 30)
+        self.assertEqual(self._turns(), [("turn-1", 7)])
+        common.read_transcript = real
+        hook.purge_old_records(self.conn, 30)
+        self.assertEqual(total(self.conn, "SUM(turns), SUM(output_tokens)"), (1, 12))
+
+    def test_nothing_is_purged_if_a_subagent_transcript_cannot_be_read(self):
+        day = 24 * 3600
+        self._write(self._prompt(40 * day + 9),
+                    self._reply("m1", 12, 40 * day + 1, stop="end_turn"))
+        (self.project / "s" / "subagents" / "agent-x.jsonl").mkdir(parents=True)
+        self._old_turn(1, 40 * day, tokens=7)
+        with self.assertRaises(OSError):
+            hook.purge_old_records(self.conn, 30)
+        self.assertEqual(self._turns(), [("turn-1", 7)])
+
+    def test_nothing_can_be_added_between_totalling_and_purging(self):
+        self._old_turn(1, 40 * 24 * 3600)
+        other = sqlite3.connect(self.tmp / "usage.db", timeout=0)
+        self.addCleanup(other.close)
+        real = common.save_totals_before_purge
+        self.addCleanup(setattr, common, "save_totals_before_purge", real)
+
+        def total_then_write(conn, cutoff):
+            real(conn, cutoff)
+            with self.assertRaises(sqlite3.OperationalError):
+                other.execute("INSERT INTO turns (session_id, turn_id, recorded_at)"
+                              " VALUES ('peer', 't', '2000-01-01T00:00:00+00:00')")
+
+        common.save_totals_before_purge = total_then_write
+        hook.purge_old_records(self.conn, 30)
 
     def test_purge_watermark_filters_calls_by_utc_time(self):
         for watermark in ("2026-01-01T09:", "2026-01-01T09:00:00+00:00"):

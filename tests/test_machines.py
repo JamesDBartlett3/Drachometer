@@ -251,6 +251,25 @@ class HourlyTotalsTest(test_mesh.MeshTestBase):
             hook.purge_old_records(self.conn, 30)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 1)
 
+    def test_detail_that_counted_less_does_not_replace_a_total(self):
+        add_turn(self.conn, self.me, "s", at="2026-01-01T09:00:00+00:00", output_tokens=100)
+        common.refresh_hourly_totals(self.conn, self.me)
+        self.conn.execute("UPDATE turns SET output_tokens = 10")
+        self.assertEqual(common.refresh_hourly_totals(self.conn, self.me), 0)
+
+    def test_an_older_copy_does_not_lower_a_total(self):
+        row = [self.me, "2026-01-01T09", "", "", "", 1, 1, 0, 100, 0, 0, "{}", 2]
+        common.store_totals_row(self.conn, tuple(row))
+        older = tuple(row[:8] + [7] + row[9:12] + [1])
+        common.merge_own_totals(self.conn, self.me, [older], from_peer=False)
+        self.assertEqual(total(self.conn, "output_tokens"), (100,))
+
+    def test_a_name_taken_back_beats_a_late_record_of_the_one_between(self):
+        for name, day in (("A", 1), ("A", 3), ("B", 2)):
+            common.record_machine_name(self.conn, "m", name, f"2026-01-0{day}T00:00:00+00:00")
+        self.assertEqual(self.conn.execute(
+            "SELECT name FROM machines WHERE machine_id = 'm'").fetchone(), ("A",))
+
     def test_recounting_never_lowers_a_total(self):
         at = hours_ago(5)
         for i in range(3):

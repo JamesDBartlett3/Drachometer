@@ -1506,7 +1506,7 @@
       // --- Usage: turns where this database has them, hourly totals elsewhere ---
       // Retention deletes turns but keeps each machine's hourly totals. An hour
       // is read from the totals only when they cover more turns than the rows
-      // still here, so nothing is ever counted twice.
+      // still here, or as many turns and more tokens, so nothing is counted twice.
       const USAGE_SQL = `
     DROP TABLE IF EXISTS temp.usage;
     DROP TABLE IF EXISTS temp.purged_hours;
@@ -1516,9 +1516,11 @@
     INSERT INTO purged_hours
       SELECT h.machine_id, h.hour FROM usage_hourly h
       GROUP BY h.machine_id, h.hour
-      HAVING SUM(h.turns) > (
-        SELECT COUNT(*) FROM turns t
-        WHERE t.machine_id = h.machine_id AND instr(t.turn_id, '#') = 0
+      HAVING (SUM(h.turns), SUM(h.input_tokens + h.output_tokens + h.cache_read_tokens + h.cache_creation_tokens)) > (
+        SELECT TOTAL(instr(t.turn_id, '#') = 0),
+               TOTAL(t.input_tokens) + TOTAL(t.output_tokens) + TOTAL(t.cache_read_tokens) + TOTAL(t.cache_creation_tokens)
+        FROM turns t
+        WHERE t.machine_id = h.machine_id
           AND t.recorded_at >= h.hour || ':' AND t.recorded_at < h.hour || ';');
     CREATE TEMP TABLE usage AS
       SELECT t.recorded_at, t.machine_id, t.session_id,
